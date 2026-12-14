@@ -25,15 +25,19 @@ use warren_core::{ExecRequest, ExecResult, InstanceType, T3_PORT};
 use super::{
     Ctx,
     api::Api,
-    runcmd,
-    shell::percent_encode,
-    status_line,
+    runcmd, status_line,
     sync::{self, Binding},
 };
 
 /// Exec timeout for `t3 pair`/`t3 status`: the server is already running, so
 /// these answer at once; the bound only guards a wedged instance.
 const T3_EXEC_TIMEOUT_SEC: u32 = 120;
+/// How long `warren t3 up|pair` waits for the T3 server to accept `t3 pair`:
+/// the instance reads `running` as soon as the gateway answers on 3737, while
+/// the wrapped `t3 serve` may still be booting.
+const SERVER_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Poll interval while the T3 server starts.
+const SERVER_READY_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 /// Exec timeout for `t3 connect`: a headless sign-in can wait on the user.
 const T3_CONNECT_TIMEOUT_SEC: u32 = 600;
 /// Lifetime of the signed URL wrapped around a pairing link.
@@ -60,6 +64,7 @@ async fn up(ctx: &Ctx, args: &T3UpArgs) -> Result<i32, Failure> {
     let run_args = up_run_args(args, &template, &sync::dir_name(&cwd));
     let (binding, inst) = runcmd::bind(&api, &cwd, &run_args).await?;
     let inst = runcmd::ensure_running(&api, &binding.id, inst).await?;
+    ensure_t3_instance(&api, &binding.id, &inst).await?;
     if !args.no_sync {
         let report = sync::push(
             &api,
@@ -85,6 +90,7 @@ async fn pair(ctx: &Ctx, args: &T3PairArgs) -> Result<i32, Failure> {
     let api = ctx.api()?;
     let inst = api.get_instance(&binding.id).await?;
     let inst = runcmd::ensure_running(&api, &binding.id, inst).await?;
+    ensure_t3_instance(&api, &binding.id, &inst).await?;
     emit_pairing(ctx, &api, &binding, &inst, args.port, &args.pair_ttl).await
 }
 
@@ -232,7 +238,29 @@ fn bound(cwd: &Path) -> Result<Binding, Failure> {
     })
 }
 
-/// Mint a pairing link inside the instance and emit it (human or `--json`).
+/// Refuse to drive an instance that is not a T3 one (a `.warren` binding can
+/// point at any instance, e.g. one `warren run` made): the `t3` CLI must be
+/// on PATH inside, else every later step would fail obscurely.
+async fn ensure_t3_instance(api: &Api, id: &str, inst: &Value) -> Result<(), Failure> {
+    let template = empty_dash(runcmd::str_field(inst, "template_name"));
+    let req = ExecRequest {
+        command: "command -v t3".to_string(),
+        timeout_seconds: T3_EXEC_TIMEOUT_SEC,
+        ..Default::default()
+    };
+    let result = api.exec(id, &req).await?;
+    if result.exit_code != 0 {
+        return Err(Failure::usage(format!(
+            "instance {id} (template {template}) is bound to this directory but has no t3 CLI; \
+             it is not a T3 Code instance. Run 'warren t3 up --new' to create one, or \
+             'warren run --unbind' first"
+        )));
+    }
+    Ok(())
+}
+
+/// Mint a pairing link inside the instance and emit it (human or `--json`),
+/// retrying while the wrapped T3 server is still starting.
 async fn emit_pairing(
     ctx: &Ctx,
     api: &Api,
@@ -242,14 +270,18 @@ async fn emit_pairing(
     ttl: &str,
 ) -> Result<i32, Failure> {
     let base = base_dir(inst);
-    let result = exec_t3(
-        api,
-        &binding.id,
-        &base,
-        &pair_command(&base, ttl),
-        T3_EXEC_TIMEOUT_SEC,
-    )
-    .await?;
+    let command = pair_command(&base, ttl);
+    let deadline = std::time::Instant::now() + SERVER_READY_TIMEOUT;
+    let result = loop {
+        match exec_t3(api, &binding.id, &base, &command, T3_EXEC_TIMEOUT_SEC).await {
+            Ok(result) => break result,
+            Err(e) if std::time::Instant::now() < deadline => {
+                eprintln!("warren: the T3 server is not answering yet, retrying: {e}");
+                tokio::time::sleep(SERVER_READY_POLL).await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let info = parse_pair_output(&result.stdout).ok_or_else(|| {
         Failure::local(format!(
             "could not find a pairing URL in `t3 pair` output from instance {}:\n{}",
@@ -267,13 +299,11 @@ async fn emit_pairing(
     } else {
         rewrite_pairing_url(signed_url, &info.pairing_url)
     };
-    let app_link = app_link_for(&web_url);
     let v = json!({
         "instance_id": binding.id,
         "remote_root": binding.remote_root,
         "port": port,
         "pairing_url": web_url,
-        "app_link": app_link,
         "expires": info.expires,
         "local_pairing_url": info.pairing_url,
     });
@@ -284,13 +314,21 @@ async fn emit_pairing(
             empty_dash(runcmd::str_field(inst, "template_name")),
             binding.remote_root,
         );
-        s.push_str(&format!("Pairing URL (web): {}\n", v["pairing_url"].as_str().unwrap_or_default()));
-        s.push_str(&format!("App link: {}\n", v["app_link"].as_str().unwrap_or_default()));
+        s.push_str(&format!(
+            "Pairing URL (web): {}\n",
+            v["pairing_url"].as_str().unwrap_or_default()
+        ));
         if let Some(expires) = info.expires.as_deref() {
             s.push_str(&format!("Expires: {expires}\n"));
         }
+        if port != t3_port(None, inst) {
+            s.push_str(&format!(
+                "Note: --port {port} was signed, but this template runs T3 on {} unless its image moved it.\n",
+                t3_port(None, inst)
+            ));
+        }
         s.push_str("The web link goes through Warren (signed URL, then the T3 pairing token).\n");
-        s.push_str("For the desktop/mobile apps, link this environment to your T3 account with 'warren t3 connect'.\n");
+        s.push_str("For the desktop/mobile apps, link this environment to your T3 account with 'warren t3 connect' (direct app pairing through the edge is not supported).\n");
         s.push_str(&format!(
             "Add the project in T3 Code: {}\n",
             binding.remote_root
@@ -346,11 +384,13 @@ fn effective_template(template: Option<&str>) -> String {
 /// Firecracker init mode does not run for system images) and there is no
 /// macOS variant; a custom template takes responsibility for its own entrypoint.
 fn validate_kind(kind: Option<InstanceType>, template: &str) -> Result<(), Failure> {
+    // `warren-t3@1` is still the built-in template: compare without the pin.
+    let name = template.split('@').next().unwrap_or(template);
     match kind {
         Some(InstanceType::Mac) => Err(Failure::usage(
             "--type mac is not supported by `warren t3` yet: there is no macOS warren-t3 template (install t3 in a warren-macos instance by hand; see docs/t3code.md)",
         )),
-        Some(InstanceType::Vm) if template == DEFAULT_TEMPLATE => Err(Failure::usage(
+        Some(InstanceType::Vm) if name == DEFAULT_TEMPLATE => Err(Failure::usage(
             "--type vm is not supported by warren-t3 yet: its T3 server starts from the Docker entrypoint, which Firecracker init mode does not run for system images; use --type default",
         )),
         _ => Ok(()),
@@ -378,9 +418,21 @@ fn up_run_args(args: &T3UpArgs, template: &str, dir_name: &str) -> RunArgs {
     }
 }
 
-/// The T3 state directory inside the instance: `<mount_path>/.t3`, where the
-/// persistent home is. Falls back to the Linux template's `/home/agent/.t3`.
+/// The T3 state directory inside the instance: the template's `T3CODE_HOME`
+/// when it sets one (the instance env carries template defaults), else
+/// `<mount_path>/.t3` under the persistent home. Falls back to the Linux
+/// template's `/home/agent/.t3`.
 fn base_dir(inst: &Value) -> String {
+    if let Some(home) = inst
+        .get("env")
+        .and_then(Value::as_object)
+        .and_then(|env| env.get("T3CODE_HOME"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        return home.trim_end_matches('/').to_string();
+    }
     let mount = runcmd::str_field(inst, "mount_path").trim_end_matches('/');
     if mount.is_empty() {
         "/home/agent/.t3".to_string()
@@ -426,27 +478,24 @@ fn connect_command(base_dir: &str, for_email: Option<&str>) -> String {
 }
 
 /// What `t3 pair` printed that matters: the pairing URL (with its `#token`
-/// fragment), the `t3code://` app link and the expiry, picked out of the QR
-/// code and decoration around them.
+/// fragment) and the expiry, picked out of the QR code and decoration around
+/// them. (`t3` also prints a `t3code://` app link for the un-rewritten URL;
+/// it is not used because through the edge the desktop app cannot pair.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairInfo {
     pub pairing_url: String,
-    pub app_link: Option<String>,
     pub expires: Option<String>,
 }
 
 pub fn parse_pair_output(stdout: &str) -> Option<PairInfo> {
     let mut info = PairInfo {
         pairing_url: String::new(),
-        app_link: None,
         expires: None,
     };
     for line in stdout.lines() {
         let line = line.trim();
         if let Some(url) = line.strip_prefix("Pairing URL:") {
             info.pairing_url = url.trim().to_string();
-        } else if let Some(url) = line.strip_prefix("App link:") {
-            info.app_link = Some(url.trim().to_string());
         } else if let Some(when) = line.strip_prefix("Expires:") {
             info.expires = Some(when.trim().to_string());
         }
@@ -484,15 +533,11 @@ pub fn rewrite_pairing_url(signed_url: &str, pairing_url: &str) -> String {
         None => (trimmed.split('#').next().unwrap_or(trimmed), None),
     };
     let signed_base = signed_base.trim_end_matches('/');
+    let signed_query = signed_query.filter(|q| !q.is_empty());
 
     let mut out = format!("{signed_base}{path}");
-    let signed_query = signed_query.filter(|q| !q.is_empty());
-    if let (Some(q), true) = (signed_query, !path.contains('?')) {
-        out.push('?');
-        out.push_str(q);
-    } else if let (Some(first), Some(q)) = (path.split_once('?').map(|(_, q)| q), signed_query) {
-        let _ = first;
-        out.push('&');
+    if let Some(q) = signed_query {
+        out.push(if path.contains('?') { '&' } else { '?' });
         out.push_str(q);
     }
     if let Some(f) = fragment {
@@ -500,11 +545,6 @@ pub fn rewrite_pairing_url(signed_url: &str, pairing_url: &str) -> String {
         out.push_str(f);
     }
     out
-}
-
-/// The `t3code://pair?...` app link for a (rewritten) pairing URL.
-pub fn app_link_for(pairing_url: &str) -> String {
-    format!("t3code://pair?pairingUrl={}", percent_encode(pairing_url))
 }
 
 #[cfg(test)]
@@ -531,12 +571,6 @@ Note: This URL is only reachable from this machine.
         assert_eq!(
             info.pairing_url,
             "http://127.0.0.1:3773/pair#token=V4Q28M4FRZ44"
-        );
-        assert_eq!(
-            info.app_link.as_deref(),
-            Some(
-                "t3code://pair?pairingUrl=http%3A%2F%2F127.0.0.1%3A3773%2Fpair%23token%3DV4Q28M4FRZ44"
-            )
         );
         assert_eq!(info.expires.as_deref(), Some("2026-12-14T04:06:56.809Z"));
         assert!(parse_pair_output("no pairing here\n").is_none());
@@ -574,14 +608,6 @@ Note: This URL is only reachable from this machine.
     }
 
     #[test]
-    fn app_links_encode_the_pairing_url() {
-        assert_eq!(
-            app_link_for("http://ab12cd34ef-3773.warren.localhost:7337/pair#token=x"),
-            "t3code://pair?pairingUrl=http%3A%2F%2Fab12cd34ef-3773.warren.localhost%3A7337%2Fpair%23token%3Dx"
-        );
-    }
-
-    #[test]
     fn commands_quote_their_arguments() {
         assert_eq!(
             pair_command("/home/agent/.t3", "15m"),
@@ -609,6 +635,12 @@ Note: This URL is only reachable from this machine.
     fn base_dir_and_port_come_from_the_template() {
         let inst = json!({ "mount_path": "/home/agent", "default_port": 3773 });
         assert_eq!(base_dir(&inst), "/home/agent/.t3");
+        // The template's T3CODE_HOME wins over the mount-path guess.
+        let moved = json!({
+            "mount_path": "/home/agent",
+            "env": { "T3CODE_HOME": "/srv/t3-state/" },
+        });
+        assert_eq!(base_dir(&moved), "/srv/t3-state");
         assert_eq!(t3_port(None, &inst), 3773);
         assert_eq!(t3_port(Some(4000), &inst), 4000);
         let mac = json!({ "mount_path": "/Users/lume/", "default_port": 0 });
@@ -623,6 +655,8 @@ Note: This URL is only reachable from this machine.
         assert!(validate_kind(None, "warren-t3").is_ok());
         assert!(validate_kind(Some(InstanceType::Default), "warren-t3").is_ok());
         assert!(validate_kind(Some(InstanceType::Vm), "warren-t3").is_err());
+        // A pinned built-in template is still the built-in template.
+        assert!(validate_kind(Some(InstanceType::Vm), "warren-t3@1").is_err());
         assert!(validate_kind(Some(InstanceType::Vm), "my-t3-image").is_ok());
         assert!(validate_kind(Some(InstanceType::Mac), "warren-t3").is_err());
         assert!(validate_kind(Some(InstanceType::Mac), "my-t3-image").is_err());

@@ -28,11 +28,17 @@ ARG T3CODE_VERSION=0.1.16
 # The installer drops `<home>/runtime/versions/<version>/` plus a launcher.
 # T3CODE_HOME here is only the install location: at runtime the entrypoint
 # passes --base-dir ~/.t3, so userdata lands in the persistent home.
+# `latest` means "no pin": unset the variable so the installer resolves the
+# newest stable release itself (an exact version would be looked up as
+# `.../vlatest/...` and 404). The installer moves a root-owned 0700 staging
+# directory into place, so the tree is opened up for the agent user who runs
+# `t3 serve` at runtime (the entrypoint drops to uid 1000).
 # hadolint ignore=DL4006
 RUN set -eux; \
-    if [ "$T3CODE_VERSION" != latest ]; then export T3CODE_VERSION; fi; \
+    if [ "$T3CODE_VERSION" = latest ]; then unset T3CODE_VERSION; fi; \
     T3CODE_HOME=/usr/local/lib/t3code T3CODE_INSTALL_BIN_DIR=/usr/local/bin \
         sh -c 'curl -fsSL https://t3.codes/install.sh | sh'; \
+    chmod -R a+rX /usr/local/lib/t3code; \
     /usr/local/bin/t3 --version; \
     su agent -c 'cd /home/agent && t3 --version && claude --version && codex --version && opencode --version'; \
     rm -rf /root/.t3 /root/.local /home/agent/.t3 /home/agent/.local

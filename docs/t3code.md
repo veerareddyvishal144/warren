@@ -79,7 +79,7 @@ For API-key providers, prefer the instance `env` at create time for ordinary key
 
 - `warren t3 status` — instance state plus the server's own Connect/service view.
 - `curl -H "X-Warren-Key: $KEY" http://<id>-3737.<base>/v1/health` — gateway health; `wrapped.running` says whether `t3 serve` is up, `wrapped.error` why not. `warren instances logs <id>` shows the entrypoint's output (the server logs to stdout).
-- Pairing expired or unknown: `warren t3 pair` mints a new one (default TTL 15m). Signed Warren URLs last an hour; minting a pair does not extend the signed part, so re-run `warren t3 up` for a fresh signed link.
+- Pairing expired or unknown: `warren t3 pair` mints a new one (default TTL 15m). Signed Warren URLs last an hour; minting a pair does not extend the signed part, so re-run `warren t3 up --no-sync` for a fresh signed link (plain `up` would also push the local directory over the instance, overwriting edits made inside since the last `warren sync pull`).
 - Providers missing in T3 settings: check PATH inside (`warren shell <id>`), then refresh provider status in T3. The CLIs are under `/usr/local/bin` for every user.
 
 ## Limits

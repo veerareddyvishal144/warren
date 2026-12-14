@@ -545,40 +545,21 @@ fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 /// The gateway URL for an instance object: `url` rewritten to the explicit
-/// `<id>-3737` host when the template's default port is a service port (the
-/// PTY lives on the gateway, which always listens on 3737; see
-/// `warren_sdk::Client::gateway_url` for the typed twin of this rewrite).
+/// `<id>-3737` host when the template's default port is a service port. The
+/// PTY lives on the gateway, which always listens on 3737; the rewrite
+/// itself is `warren_sdk::Client::gateway_url`, the one implementation.
 pub fn gateway_instance_url(inst: &Value) -> String {
-    let url = str_field(inst, "url");
-    let id = str_field(inst, "id");
-    let default_port = inst
-        .get("default_port")
-        .and_then(Value::as_u64)
-        .unwrap_or(3737);
-    if url.is_empty() || id.is_empty() || default_port == 3737 {
-        return url.to_string();
-    }
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
+    let parsed = warren_core::Instance {
+        id: str_field(inst, "id").to_string(),
+        url: str_field(inst, "url").to_string(),
+        default_port: inst
+            .get("default_port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(warren_core::GATEWAY_PORT),
+        ..Default::default()
     };
-    let authority_start = scheme_end + 3;
-    let rest = &url[authority_start..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host_end = host_port.find(':').unwrap_or(host_port.len());
-    let host = &host_port[..host_end];
-    if host.split('.').next() == Some(id) {
-        let mut out = String::with_capacity(url.len() + 6);
-        out.push_str(&url[..authority_start]);
-        out.push_str(id);
-        out.push_str("-3737");
-        out.push_str(&host_port[id.len()..]);
-        out.push_str(&url[authority_start + authority_end..]);
-        out
-    } else {
-        url.to_string()
-    }
+    warren_sdk::Client::gateway_url(&parsed)
 }
 
 #[cfg(test)]

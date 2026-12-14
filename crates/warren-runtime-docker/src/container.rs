@@ -102,10 +102,16 @@ pub(crate) fn pick_ip(inspect: &ContainerInspectResponse, preferred: &str) -> Op
     others.into_iter().find_map(|(_, e)| address(&e.ip_address))
 }
 
-/// Port bindings for the published mode: the gateway and terminal ports on a
-/// free 127.0.0.1 port each, assigned by the engine.
-pub(crate) fn published_port_bindings() -> PortMap {
-    [GATEWAY_PORT, TERMINAL_PORT]
+/// Port bindings for the published mode: the gateway and terminal ports, plus
+/// the template's default port when it is another service (e.g. `warren-t3`'s
+/// T3 server on 3773, which the bare instance URL and signed URLs land on), on
+/// a free 127.0.0.1 port each, assigned by the engine.
+pub(crate) fn published_port_bindings(default_port: u16) -> PortMap {
+    let mut ports = vec![GATEWAY_PORT, TERMINAL_PORT];
+    if default_port != 0 && !ports.contains(&default_port) {
+        ports.push(default_port);
+    }
+    ports
         .into_iter()
         .map(|p| {
             (
@@ -200,7 +206,9 @@ pub(crate) fn create_body(
         extra_hosts: spec
             .dev_mode
             .then(|| vec!["host.docker.internal:host-gateway".to_string()]),
-        port_bindings: spec.publish_ports.then(published_port_bindings),
+        port_bindings: spec
+            .publish_ports
+            .then(|| published_port_bindings(inst.default_port)),
         ..Default::default()
     };
     let mut labels = HashMap::from([
@@ -646,11 +654,18 @@ mod tests {
     use bollard::models::{EndpointSettings, NetworkSettings};
 
     #[test]
-    fn published_ports_bind_gateway_and_terminal_on_loopback_and_parse_back() {
-        let bindings = published_port_bindings();
+    fn published_ports_bind_gateway_terminal_and_the_default_port_on_loopback_and_parse_back() {
+        let bindings = published_port_bindings(GATEWAY_PORT);
         let mut keys: Vec<_> = bindings.keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["3737/tcp", "7681/tcp"]);
+        // A service default port (warren-t3) is published too; no duplicates.
+        let bindings = published_port_bindings(3773);
+        let mut keys: Vec<_> = bindings.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["3737/tcp", "3773/tcp", "7681/tcp"]);
+        assert_eq!(published_port_bindings(0).len(), 2);
+        assert_eq!(published_port_bindings(7681).len(), 2);
         for b in bindings.values().flatten().flatten() {
             assert_eq!(b.host_ip.as_deref(), Some("127.0.0.1"));
             assert_eq!(
