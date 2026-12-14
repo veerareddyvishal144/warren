@@ -6,7 +6,8 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,30 +18,54 @@ const ID: &str = "ab12cd34ef";
 
 struct Fake {
     addr: SocketAddr,
+    /// The instance's `default_port` the fake reports.
+    default_port: Arc<AtomicU16>,
+    /// Whether `command -v t3` inside the instance succeeds.
+    has_t3: Arc<AtomicBool>,
 }
 
 impl Fake {
     fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
+
+    fn set_default_port(&self, port: u16) {
+        self.default_port.store(port, Ordering::Relaxed);
+    }
+
+    fn set_has_t3(&self, has: bool) {
+        self.has_t3.store(has, Ordering::Relaxed);
+    }
 }
 
 async fn start_fake() -> Fake {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let default_port = Arc::new(AtomicU16::new(3737));
+    let has_t3 = Arc::new(AtomicBool::new(true));
+    let (dp, t3) = (default_port.clone(), has_t3.clone());
     tokio::spawn(async move {
         while let Ok((sock, _)) = listener.accept().await {
-            tokio::spawn(handle(sock, addr));
+            tokio::spawn(handle(sock, addr, dp.clone(), t3.clone()));
         }
     });
-    Fake { addr }
+    Fake {
+        addr,
+        default_port,
+        has_t3,
+    }
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-async fn handle(mut sock: TcpStream, addr: SocketAddr) {
+async fn handle(
+    mut sock: TcpStream,
+    addr: SocketAddr,
+    default_port: Arc<AtomicU16>,
+    has_t3: Arc<AtomicBool>,
+) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -79,7 +104,15 @@ async fn handle(mut sock: TcpStream, addr: SocketAddr) {
     }
     let body = String::from_utf8_lossy(&buf[header_end..header_end + content_length]).to_string();
     let path = target.split('?').next().unwrap_or("").to_string();
-    let (status, ctype, out) = route(&method, &path, &body, authed, addr);
+    let (status, ctype, out) = route(
+        &method,
+        &path,
+        &body,
+        authed,
+        addr,
+        default_port.load(Ordering::Relaxed),
+        has_t3.load(Ordering::Relaxed),
+    );
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -100,13 +133,13 @@ fn workspace() -> Value {
     json!({ "id": "ws_abc", "name": "acme", "created_at": 1763000000 })
 }
 
-fn instance(addr: SocketAddr) -> Value {
+fn instance(addr: SocketAddr, default_port: u16) -> Value {
     json!({
         "id": ID, "workspace_id": "ws_abc", "name": "Production agent", "template": "warren-agent", "template_name": "warren-agent",
         "template_revision": 1, "image_ref": "warren/agent:dev", "type": "default", "status": "running", "status_reason": "",
         "resources": { "cpu": 2, "memory": 4, "disk": 4 }, "region": "local", "metadata": {}, "env": {}, "network": "allow-all",
         "auto_sleep": true, "idle_timeout_seconds": 900,
-        "url": format!("http://{addr}"), "default_port": 3737, "mount_path": "/home/agent", "agent_api": true, "parent_id": "",
+        "url": format!("http://{addr}"), "default_port": default_port, "mount_path": "/home/agent", "agent_api": true, "parent_id": "",
         "created_at": 1763000000, "updated_at": 1763000100, "started_at": 1763000050, "stopped_at": 0, "slept_at": 0,
         "last_activity_at": 1763000100, "runtime": "docker", "disk_used_bytes": 123456
     })
@@ -118,11 +151,15 @@ fn route(
     body: &str,
     authed: bool,
     addr: SocketAddr,
+    default_port: u16,
+    has_t3: bool,
 ) -> (u16, &'static str, String) {
     const JSON: &str = "application/json";
     let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let exec_path = format!("/v1/instances/{ID}/exec");
     let stop_path = format!("/v1/instances/{ID}/stop");
+    let sleep_path = format!("/v1/instances/{ID}/sleep");
+    let signed_path = format!("/v1/instances/{ID}/signed-url");
     let get_path = format!("/v1/instances/{ID}");
     match (method, path) {
         ("GET", "/v1/health") => (200, JSON, json!({ "healthy": true, "version": "test", "runtimes": ["docker"], "time": 1763000000 }).to_string()),
@@ -138,13 +175,34 @@ fn route(
             ws["awake_count"] = json!(1);
             (200, JSON, ws.to_string())
         }
-        ("GET", "/v1/instances") => (200, JSON, json!({ "data": [instance(addr)] }).to_string()),
-        ("GET", p) if p == get_path => (200, JSON, instance(addr).to_string()),
+        ("GET", "/v1/instances") => (200, JSON, json!({ "data": [instance(addr, default_port)] }).to_string()),
+        ("GET", p) if p == get_path => (200, JSON, instance(addr, default_port).to_string()),
+        ("POST", "/v1/instances") => (201, JSON, instance(addr, default_port).to_string()),
         ("POST", p) if p == exec_path => {
             let command = body["command"].as_str().unwrap_or("");
-            (200, JSON, json!({ "exit_code": 3, "stdout": format!("ran: {command}\n"), "stderr": "warn\n", "duration_ms": 5 }).to_string())
+            if command.contains("command -v t3") {
+                if has_t3 {
+                    (200, JSON, json!({ "exit_code": 0, "stdout": "/usr/local/bin/t3\n", "stderr": "", "duration_ms": 5 }).to_string())
+                } else {
+                    (200, JSON, json!({ "exit_code": 127, "stdout": "", "stderr": "t3: not found\n", "duration_ms": 5 }).to_string())
+                }
+            } else if command.contains("t3 pair") {
+                let stdout = "Pairing with warren.\n\nPairing URL: http://127.0.0.1:3773/pair#token=V4Q28M4FRZ44\nApp link: t3code://pair?pairingUrl=x\nToken: V4Q28M4FRZ44\nExpires: 2026-12-14T04:06:56.809Z\n";
+                (200, JSON, json!({ "exit_code": 0, "stdout": stdout, "stderr": "", "duration_ms": 5 }).to_string())
+            } else if command.contains("t3 status") {
+                let stdout = json!({ "service": { "installed": false }, "connect": { "enabled": false }, "lan": { "enabled": false } }).to_string();
+                (200, JSON, json!({ "exit_code": 0, "stdout": stdout, "stderr": "", "duration_ms": 5 }).to_string())
+            } else {
+                (200, JSON, json!({ "exit_code": 3, "stdout": format!("ran: {command}\n"), "stderr": "warn\n", "duration_ms": 5 }).to_string())
+            }
         }
         ("POST", p) if p == stop_path => (200, JSON, json!({ "id": ID, "status": "stopping" }).to_string()),
+        ("POST", p) if p == sleep_path => (200, JSON, json!({ "id": ID, "status": "sleeping" }).to_string()),
+        ("GET", p) if p == signed_path => (
+            200,
+            JSON,
+            json!({ "url": format!("http://{ID}-3773.warren.localhost:7337/?warren_token=signed-token"), "expires_at": 1763003600 }).to_string(),
+        ),
         ("POST", "/v1/responses") => {
             let input = body["input"].as_str().unwrap_or("");
             if body["stream"].as_bool() == Some(true) {
@@ -193,12 +251,19 @@ fn temp_config() -> PathBuf {
 
 /// Run the binary; returns (exit code, stdout, stderr).
 async fn warren(fake: &Fake, config: &Path, args: &[&str]) -> (i32, String, String) {
+    warren_in(fake, config, Path::new("."), args).await
+}
+
+/// Run the binary with `dir` as the working directory (for commands that bind
+/// to the current directory, such as `warren run` and `warren t3`).
+async fn warren_in(fake: &Fake, config: &Path, dir: &Path, args: &[&str]) -> (i32, String, String) {
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_warren"))
         .arg("--config")
         .arg(config)
         .arg("--api-url")
         .arg(fake.url())
         .args(args)
+        .current_dir(dir)
         .env_remove("WARREN_API_KEY")
         .env_remove("WARREN_API_URL")
         .env_remove("WARREN_CONFIG")
@@ -369,6 +434,78 @@ async fn chat_streams_and_files_list() {
         out.contains("file  10 B  2025-11-13 02:13:20  notes.txt"),
         "{out}"
     );
+    cleanup(&config);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t3_up_pair_status_and_down() {
+    let fake = start_fake().await;
+    fake.set_default_port(3773);
+    let config = temp_config();
+    warren(&fake, &config, &["login", "--api-key", KEY]).await;
+    let work = config.parent().unwrap().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    // --type vm is refused before any request, pins included.
+    for template in ["warren-t3", "warren-t3@1"] {
+        let (code, _, err) = warren_in(
+            &fake,
+            &config,
+            &work,
+            &["t3", "up", "--type", "vm", "--template", template],
+        )
+        .await;
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains("--type vm is not supported"), "{err}");
+    }
+
+    // First `up`: creates the instance, binds the directory, pairs.
+    let (code, out, err) = warren_in(&fake, &config, &work, &["t3", "up", "--no-sync"]).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.contains("created instance"), "{err}");
+    assert!(
+        out.contains(
+            "Pairing URL (web): http://ab12cd34ef-3773.warren.localhost:7337/pair?warren_token=signed-token#token=V4Q28M4FRZ44"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("Expires: 2026-12-14T04:06:56.809Z"), "{out}");
+    assert!(
+        !out.contains("App link"),
+        "the unsupported app link is not printed: {out}"
+    );
+    assert!(work.join(".warren/instance.json").exists());
+
+    // `pair` reuses the binding, as JSON.
+    let (code, out, _) = warren_in(&fake, &config, &work, &["t3", "pair", "--json"]).await;
+    assert_eq!(code, 0, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["instance_id"], ID);
+    assert_eq!(v["port"], 3773);
+    assert_eq!(
+        v["pairing_url"],
+        "http://ab12cd34ef-3773.warren.localhost:7337/pair?warren_token=signed-token#token=V4Q28M4FRZ44"
+    );
+
+    // `status` shows the instance and the server's own JSON.
+    let (code, out, _) = warren_in(&fake, &config, &work, &["t3", "status"]).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("instance ab12cd34ef"), "{out}");
+    assert!(out.contains("\"connect\""), "{out}");
+
+    // A bound instance without the t3 CLI is refused with a clear fix.
+    fake.set_has_t3(false);
+    let (code, _, err) = warren_in(&fake, &config, &work, &["t3", "pair"]).await;
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("has no t3 CLI"), "{err}");
+    assert!(err.contains("warren t3 up --new"), "{err}");
+    fake.set_has_t3(true);
+
+    // `down` sleeps it.
+    let (code, out, _) = warren_in(&fake, &config, &work, &["t3", "down"]).await;
+    assert_eq!(code, 0);
+    assert_eq!(out, "ab12cd34ef  sleeping\n");
+
     cleanup(&config);
 }
 
