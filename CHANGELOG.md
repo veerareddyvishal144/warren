@@ -4,7 +4,10 @@ All notable changes to Warren are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- T3 Code as a sandbox backend: the built-in `warren-t3` template (`images/t3/Dockerfile`, derived from `warren/claude`) runs a headless T3 Code server on port 3773 under the gateway in wrap mode (`images/t3/entrypoint.sh` drops to the `agent` user; state under `~/.t3` in the persistent home; type `default` only, since Firecracker init mode does not run system-image entrypoints). New CLI `warren t3 up|pair|status|connect|down`: binds the current directory like `warren run`, pushes it, mints a pairing link inside the instance and rebases it onto a Warren signed URL for the T3 port (web pairing through the edge), and `connect` authorizes T3 Connect for the desktop/mobile apps. `scripts/build-images.sh` builds `warren/t3` (`WARREN_T3CODE_VERSION` pins the release). Docs: `docs/t3code.md`.
+- Gateway addressing for service-port templates: when a template's `default_port` is not the gateway port (e.g. `warren-t3` on 3773), the Rust SDK's `agent_for` (and the Python/TypeScript `agent()`, the MCP server's agent client, the CLI's PTY target and the dashboard) now address the gateway at the explicit `<id>-3737` host instead of the bare instance URL, which is the template's own service. `Client::gateway_url` exposes the derivation.
 
 ## [0.2.0] - 2026-11-22
 

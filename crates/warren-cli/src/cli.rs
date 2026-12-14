@@ -102,6 +102,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: SyncCmd,
     },
+    /// Run T3 Code inside a sandboxed instance bound to the current directory.
+    T3 {
+        #[command(subcommand)]
+        cmd: T3Cmd,
+    },
     // ----- setup and integration (setup.rs, doctor.rs, mac.rs, connect.rs) -----
     /// Start the daemon on this machine as a service, wait for it and save an API key.
     Up(UpArgs),
@@ -435,6 +440,80 @@ pub struct SyncArgs {
     /// A directory or file name to leave out (repeatable), on top of the defaults.
     #[arg(long = "exclude", value_name = "NAME")]
     pub exclude: Vec<String>,
+}
+
+/// `warren t3 ...`: a T3 Code server inside a `warren-t3` instance.
+#[derive(Debug, Subcommand)]
+pub enum T3Cmd {
+    /// Bind (creating if needed), wake, sync this directory, then print a pairing link.
+    Up(T3UpArgs),
+    /// Mint a fresh pairing link for the bound instance.
+    Pair(T3PairArgs),
+    /// The bound instance and the T3 server's own status (`t3 status --json` inside).
+    Status,
+    /// Authorize T3 Connect inside the bound instance, so other devices can reach it.
+    Connect(T3ConnectArgs),
+    /// Sleep the bound instance (with --delete: destroy it and forget the binding).
+    Down(T3DownArgs),
+}
+
+/// Arguments of `warren t3 up`.
+#[derive(Debug, Args)]
+pub struct T3UpArgs {
+    /// Create a fresh instance even when the directory is already bound.
+    #[arg(long)]
+    pub new: bool,
+    /// Instance type when creating: default (the only type warren-t3 supports).
+    #[arg(long = "type", value_name = "default|vm|mac", value_parser = parse_instance_type)]
+    pub kind: Option<InstanceType>,
+    /// Template when creating (default warren-t3).
+    #[arg(long)]
+    pub template: Option<String>,
+    /// Display name when creating.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Remote directory the current directory maps to (default: <mount_path>/work/<directory name>).
+    #[arg(long, value_name = "PATH")]
+    pub remote_root: Option<String>,
+    /// Do not push the current directory into the instance first.
+    #[arg(long)]
+    pub no_sync: bool,
+    /// T3 server port for the signed pairing URL (default: the instance's default port, else 3773).
+    #[arg(long, value_name = "N")]
+    pub port: Option<u16>,
+    /// Pairing token lifetime, as `t3 pair --ttl` accepts it (default 15m).
+    #[arg(long = "pair-ttl", value_name = "TTL", default_value = "15m")]
+    pub pair_ttl: String,
+}
+
+/// Arguments of `warren t3 pair`.
+#[derive(Debug, Args)]
+pub struct T3PairArgs {
+    /// T3 server port for the signed pairing URL (default: the instance's default port, else 3773).
+    #[arg(long, value_name = "N")]
+    pub port: Option<u16>,
+    /// Pairing token lifetime, as `t3 pair --ttl` accepts it (default 15m).
+    #[arg(long = "pair-ttl", value_name = "TTL", default_value = "15m")]
+    pub pair_ttl: String,
+}
+
+/// Arguments of `warren t3 connect`.
+#[derive(Debug, Args)]
+pub struct T3ConnectArgs {
+    /// Ask a signed-in device on this T3 account to add the machine, instead of signing in inside the instance.
+    #[arg(long = "for", value_name = "EMAIL")]
+    pub for_email: Option<String>,
+    /// Restart the instance after authorizing, so the T3 server picks T3 Connect up.
+    #[arg(long)]
+    pub restart: bool,
+}
+
+/// Arguments of `warren t3 down`.
+#[derive(Debug, Args)]
+pub struct T3DownArgs {
+    /// Destroy the bound instance instead of sleeping it, and forget the binding.
+    #[arg(long)]
+    pub delete: bool,
 }
 
 /// `warren templates ...`
@@ -1654,6 +1733,101 @@ mod tests {
                 cmd: SkillCmd::Install { project: true }
             }
         ));
+    }
+
+    #[test]
+    fn t3_commands() {
+        let Command::T3 { cmd: T3Cmd::Up(u) } = parse(&["t3", "up"]).command else {
+            panic!()
+        };
+        assert!(!u.new && u.kind.is_none() && u.template.is_none() && u.port.is_none());
+        assert!(!u.no_sync);
+        assert_eq!(u.pair_ttl, "15m");
+
+        let Command::T3 { cmd: T3Cmd::Up(u) } = parse(&[
+            "t3",
+            "up",
+            "--new",
+            "--type",
+            "default",
+            "--template",
+            "warren-t3",
+            "--name",
+            "x",
+            "--remote-root",
+            "/home/agent/work/x",
+            "--no-sync",
+            "--port",
+            "3773",
+            "--pair-ttl",
+            "1h",
+        ])
+        .command
+        else {
+            panic!()
+        };
+        assert!(u.new && u.no_sync);
+        assert_eq!(u.kind, Some(InstanceType::Default));
+        assert_eq!(u.template.as_deref(), Some("warren-t3"));
+        assert_eq!(u.name.as_deref(), Some("x"));
+        assert_eq!(u.remote_root.as_deref(), Some("/home/agent/work/x"));
+        assert_eq!(u.port, Some(3773));
+        assert_eq!(u.pair_ttl, "1h");
+
+        let Command::T3 {
+            cmd: T3Cmd::Pair(p),
+        } = parse(&["t3", "pair", "--pair-ttl", "5m"]).command
+        else {
+            panic!()
+        };
+        assert_eq!(p.pair_ttl, "5m");
+        assert!(p.port.is_none());
+
+        assert!(matches!(
+            parse(&["t3", "status"]).command,
+            Command::T3 { cmd: T3Cmd::Status }
+        ));
+
+        let Command::T3 {
+            cmd: T3Cmd::Connect(c),
+        } = parse(&["t3", "connect", "--for", "you@example.com", "--restart"]).command
+        else {
+            panic!()
+        };
+        assert_eq!(c.for_email.as_deref(), Some("you@example.com"));
+        assert!(c.restart);
+        let Command::T3 {
+            cmd: T3Cmd::Connect(c),
+        } = parse(&["t3", "connect"]).command
+        else {
+            panic!()
+        };
+        assert!(c.for_email.is_none() && !c.restart);
+
+        let Command::T3 {
+            cmd: T3Cmd::Down(d),
+        } = parse(&["t3", "down"]).command
+        else {
+            panic!()
+        };
+        assert!(!d.delete);
+        let Command::T3 {
+            cmd: T3Cmd::Down(d),
+        } = parse(&["t3", "down", "--delete"]).command
+        else {
+            panic!()
+        };
+        assert!(d.delete);
+
+        assert_eq!(
+            fails(&["t3"]).kind(),
+            ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
+        assert_eq!(fails(&["t3", "bogus"]).kind(), ErrorKind::InvalidSubcommand);
+        assert_eq!(
+            fails(&["t3", "up", "--type", "bogus"]).kind(),
+            ErrorKind::ValueValidation
+        );
     }
 
     #[test]

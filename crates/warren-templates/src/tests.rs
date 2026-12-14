@@ -193,6 +193,7 @@ async fn new_image_tag_publishes_new_revisions_without_a_stale_digest() {
         "warren-agent",
         "warren-opencode",
         "warren-claude",
+        "warren-t3",
     ] {
         let t = w.store.get_template("", name).await.unwrap();
         assert_eq!(t.revision, 2, "{name}");
@@ -382,6 +383,7 @@ async fn lists_system_templates_first_then_workspace_templates_by_name() {
             "warren-base",
             "warren-claude",
             "warren-opencode",
+            "warren-t3",
             "alpha",
             "zeta"
         ]
@@ -394,6 +396,7 @@ async fn lists_system_templates_first_then_workspace_templates_by_name() {
             "warren-base",
             "warren-claude",
             "warren-opencode",
+            "warren-t3",
             "theirs"
         ]
     );
@@ -404,7 +407,8 @@ async fn lists_system_templates_first_then_workspace_templates_by_name() {
             "warren-agent",
             "warren-base",
             "warren-claude",
-            "warren-opencode"
+            "warren-opencode",
+            "warren-t3"
         ]
     );
 }
@@ -675,6 +679,7 @@ async fn delete_rules() {
             "warren-base",
             "warren-claude",
             "warren-opencode",
+            "warren-t3",
             "busy"
         ]
     );

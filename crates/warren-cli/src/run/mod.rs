@@ -13,6 +13,7 @@ mod templates;
 mod runcmd;
 mod shell;
 mod sync;
+mod t3code;
 // Setup and integration (`up`, `down`, `status`, `doctor`, `mac init`, `connect`, `skill`).
 mod connect;
 mod doctor;
@@ -103,6 +104,7 @@ pub async fn run(cli: Cli) -> Result<i32, Failure> {
         Command::Shell(args) => shell::shell(&ctx, args).await,
         Command::Run(args) => runcmd::run(&ctx, args).await,
         Command::Sync { cmd } => sync::run(&ctx, cmd).await,
+        Command::T3 { cmd } => t3code::run(&ctx, cmd).await,
         // ----- setup and integration -----
         Command::Up(args) => setup::up(&ctx, args).await,
         Command::Down(args) => setup::down(&ctx, args).await,

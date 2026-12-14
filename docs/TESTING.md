@@ -63,7 +63,7 @@ images `warren/base:dev` and `warren/agent:dev`:
 
 ```bash
 make build                     # warrend, warren, warren-mcp and the static musl gateway (once: make musl-setup)
-make images                    # warren/base, warren/agent, warren/opencode, warren/claude carrying that gateway
+make images                    # warren/base, warren/agent, warren/opencode, warren/claude, warren/t3 carrying that gateway
 cargo test -p warren-e2e -- --ignored --test-threads=1 --nocapture
 ```
 

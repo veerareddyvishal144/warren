@@ -1570,6 +1570,7 @@ async fn templates_body(cx: Ctx) -> Result<()> {
         "warren-agent",
         "warren-opencode",
         "warren-claude",
+        "warren-t3",
     ] {
         ensure!(
             catalog
