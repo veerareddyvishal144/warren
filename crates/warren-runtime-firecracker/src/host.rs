@@ -1,17 +1,24 @@
 //! Privileged host operations: root and tool checks, the `warren-fc0` bridge with
-//! forwarding and NAT, tap devices, and per-guest egress rules. Everything shells
-//! out to `ip` and `iptables`, which is what the kernel netlink API looks like
-//! from a daemon that must also run unprivileged for development.
+//! forwarding and NAT, tap devices, per-tap anti-spoofing and per-guest egress
+//! rules. Everything shells out to `ip` and `iptables`, which is what the
+//! kernel netlink API looks like from a daemon that must also run unprivileged
+//! for development.
 //!
 //! Guest isolation: every tap is a *isolated* bridge port, so frames are only
 //! forwarded between a tap and the bridge itself, never tap to tap, and guests
-//! cannot reach each other. Forwarded traffic from the guest subnet to the
-//! link-local range (the cloud metadata service) is dropped always, and to the
-//! RFC1918 ranges unless `Config::allow_private_egress`; new connections from
-//! the guest subnet to the host's own addresses are dropped in `INPUT` under
-//! the same flag (traffic to a local address never traverses `FORWARD`). The
-//! rules are checked with `-C` before they are inserted and are left in place
-//! on shutdown.
+//! cannot reach each other. Every tap also carries two `raw PREROUTING` drops
+//! ([`antispoof_rules`]) that pin the packets arriving through it to the
+//! guest's own address and MAC, and the host's neighbour entry for the guest
+//! is static ([`neigh_pin`]), so a root user inside a guest can neither claim
+//! another address to slip past its egress rule or impersonate a neighbour
+//! toward the broker, nor ARP-poison the host. Forwarded traffic from the guest
+//! subnet to the link-local range (the cloud metadata service) is dropped
+//! always, and to the RFC1918 ranges unless `Config::allow_private_egress`;
+//! new connections from the guest subnet to the host's own addresses are
+//! dropped in `INPUT` under the same flag (traffic to a local address never
+//! traverses `FORWARD`). The rules are checked with `-C` before they are
+//! inserted; the subnet-wide ones are left in place on shutdown, the per-tap
+//! ones go with the tap.
 
 use std::{
     net::Ipv4Addr,
@@ -444,6 +451,113 @@ pub async fn set_egress(guest: Ipv4Addr, allow: bool) -> Result<()> {
     }
 }
 
+/// The anti-spoofing rules for one tap (table selector and chain first, no
+/// operation flag): in the `raw` table's `PREROUTING` chain, drop every packet
+/// that entered through `tap` with a source address other than `ip`, and every
+/// one with a source MAC other than `mac`.
+///
+/// Why `raw PREROUTING`: the guest's `agent` user has passwordless sudo, so a
+/// guest can give its interface any address it likes, and [`set_egress`]
+/// matches on the source address alone. `PREROUTING` is the one hook every
+/// packet from the tap crosses, whether it is then forwarded to the internet
+/// (`FORWARD`, where the egress drop and the MASQUERADE for the subnet live)
+/// or delivered to the host (`INPUT`, where the broker identifies instances
+/// by source address), so one pair of rules covers both; `raw` runs before
+/// conntrack, so a spoofed packet never even opens a connection entry.
+///
+/// Why `physdev`: the tap is a port of the bridge, and by the time iptables
+/// sees the packet `-i` names the bridge (`warren-fc0`), the same for every
+/// guest; `-m physdev --physdev-in <tap>` names the port the frame came in
+/// on. The `xt_physdev` match needs the `br_netfilter` module (it also makes
+/// bridged frames traverse iptables at all, `bridge-nf-call-iptables`), which
+/// every Docker host has loaded and which the image export already relies on.
+pub fn antispoof_rules(tap: &str, ip: &str, mac: &str) -> Vec<Vec<String>> {
+    let prefix = [
+        "-t",
+        "raw",
+        "PREROUTING",
+        "-m",
+        "physdev",
+        "--physdev-in",
+        tap,
+    ];
+    let by_ip = prefix
+        .iter()
+        .copied()
+        .chain(["!", "-s", ip, "-j", "DROP"])
+        .map(String::from)
+        .collect();
+    let by_mac = prefix
+        .iter()
+        .copied()
+        .chain(["-m", "mac", "!", "--mac-source", mac, "-j", "DROP"])
+        .map(String::from)
+        .collect();
+    vec![by_ip, by_mac]
+}
+
+/// Insert (`on`) or remove the [`antispoof_rules`] for `tap`, so only packets
+/// from `ip` with source MAC `mac` get past it. Applies to every guest
+/// whatever its network mode; idempotent like [`set_egress`]. Needs root.
+pub async fn tap_antispoof(tap: &str, ip: Ipv4Addr, mac: &str, on: bool) -> Result<()> {
+    require_root("change guest anti-spoofing rules")?;
+    let iptables = tool("iptables")?;
+    let ip = ip.to_string();
+    for rule in antispoof_rules(tap, &ip, mac) {
+        let parts: Vec<&str> = rule.iter().map(String::as_str).collect();
+        if on {
+            ensure_rule(&iptables, &parts).await.map_err(|e| {
+                Error::internal(format!(
+                    "{}; the anti-spoofing rules need the physdev match, which needs the \
+                     br_netfilter kernel module (modprobe br_netfilter)",
+                    e.cause().unwrap_or(&e.message)
+                ))
+            })?;
+        } else {
+            remove_rule(&iptables, &parts).await?;
+        }
+    }
+    Ok(())
+}
+
+/// `ip neigh replace <ip> lladdr <mac> dev warren-fc0 nud permanent`: the
+/// arguments that pin the host's neighbour entry for a guest.
+pub fn neigh_pin_args<'a>(ip: &'a str, mac: &'a str) -> [&'a str; 9] {
+    [
+        "neigh",
+        "replace",
+        ip,
+        "lladdr",
+        mac,
+        "dev",
+        BRIDGE,
+        "nud",
+        "permanent",
+    ]
+}
+
+/// Give the host a static neighbour entry for `ip` at `mac` on the bridge,
+/// so no guest can ARP-poison the host's view of another guest (the
+/// [`antispoof_rules`] see IPv4 packets, not ARP). Replaces any entry the
+/// kernel learned; idempotent. Needs root.
+pub async fn neigh_pin(ip: Ipv4Addr, mac: &str) -> Result<()> {
+    require_root("pin guest neighbour entries")?;
+    let ip_tool = tool("ip")?;
+    let addr = ip.to_string();
+    run(&ip_tool, &neigh_pin_args(&addr, mac)).await?;
+    Ok(())
+}
+
+/// Forget the neighbour entry of [`neigh_pin`] (`ip neigh del <ip> dev
+/// warren-fc0`); an entry that is already gone is not an error. Needs root.
+pub async fn neigh_unpin(ip: Ipv4Addr) -> Result<()> {
+    require_root("remove guest neighbour entries")?;
+    let ip_tool = tool("ip")?;
+    let addr = ip.to_string();
+    let _ = succeeds(&ip_tool, &["neigh", "del", &addr, "dev", BRIDGE]).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +637,64 @@ mod tests {
         assert_eq!(
             tap_add_args("tap-ab12cd34", Some((61000, 61000))).join(" "),
             "tuntap add tap-ab12cd34 mode tap user 61000 group 61000"
+        );
+    }
+
+    #[test]
+    fn antispoof_rules_pin_the_tap_to_its_address_and_mac() {
+        let rules = antispoof_rules("tap-ab12cd34", "172.30.0.2", "06:00:ac:1e:00:02");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules[0],
+            [
+                "-t",
+                "raw",
+                "PREROUTING",
+                "-m",
+                "physdev",
+                "--physdev-in",
+                "tap-ab12cd34",
+                "!",
+                "-s",
+                "172.30.0.2",
+                "-j",
+                "DROP"
+            ]
+        );
+        assert_eq!(
+            rules[1],
+            [
+                "-t",
+                "raw",
+                "PREROUTING",
+                "-m",
+                "physdev",
+                "--physdev-in",
+                "tap-ab12cd34",
+                "-m",
+                "mac",
+                "!",
+                "--mac-source",
+                "06:00:ac:1e:00:02",
+                "-j",
+                "DROP"
+            ]
+        );
+        // The operation flag lands after the table selector, before the chain.
+        for rule in &rules {
+            let parts: Vec<&str> = rule.iter().map(String::as_str).collect();
+            assert_eq!(
+                with_op(&parts, "-I")[..4],
+                ["-t", "raw", "-I", "PREROUTING"]
+            );
+            assert_eq!(
+                with_op(&parts, "-D")[..4],
+                ["-t", "raw", "-D", "PREROUTING"]
+            );
+        }
+        assert_eq!(
+            neigh_pin_args("172.30.0.2", "06:00:ac:1e:00:02").join(" "),
+            "neigh replace 172.30.0.2 lladdr 06:00:ac:1e:00:02 dev warren-fc0 nud permanent"
         );
     }
 
@@ -658,5 +830,48 @@ mod tests {
         set_egress(guest, false).await.unwrap();
         set_egress(guest, true).await.unwrap();
         set_egress(guest, true).await.unwrap();
+        // Anti-spoofing on a scratch tap: both rules appear once, and are gone
+        // after removal, however often either is asked for.
+        let mac = crate::net::guest_mac(guest);
+        tap_create_owned("tap-wtest1", None).await.unwrap();
+        tap_antispoof("tap-wtest1", guest, &mac, true)
+            .await
+            .unwrap();
+        tap_antispoof("tap-wtest1", guest, &mac, true)
+            .await
+            .unwrap();
+        for rule in antispoof_rules("tap-wtest1", &guest.to_string(), &mac) {
+            let parts: Vec<&str> = rule.iter().map(String::as_str).collect();
+            assert!(
+                succeeds(&iptables, &with_op(&parts, "-C")).await.unwrap(),
+                "rule present: {}",
+                rule.join(" ")
+            );
+        }
+        neigh_pin(guest, &mac).await.unwrap();
+        neigh_pin(guest, &mac).await.unwrap();
+        let shown = run(&ip, &["neigh", "show", "dev", BRIDGE]).await.unwrap();
+        let shown = lossy(&shown.stdout);
+        assert!(
+            shown.contains(&format!("{guest} lladdr {mac} PERMANENT")),
+            "static neighbour entry present: {shown}"
+        );
+        neigh_unpin(guest).await.unwrap();
+        neigh_unpin(guest).await.unwrap();
+        tap_antispoof("tap-wtest1", guest, &mac, false)
+            .await
+            .unwrap();
+        tap_antispoof("tap-wtest1", guest, &mac, false)
+            .await
+            .unwrap();
+        for rule in antispoof_rules("tap-wtest1", &guest.to_string(), &mac) {
+            let parts: Vec<&str> = rule.iter().map(String::as_str).collect();
+            assert!(
+                !succeeds(&iptables, &with_op(&parts, "-C")).await.unwrap(),
+                "rule removed: {}",
+                rule.join(" ")
+            );
+        }
+        tap_delete("tap-wtest1").await.unwrap();
     }
 }

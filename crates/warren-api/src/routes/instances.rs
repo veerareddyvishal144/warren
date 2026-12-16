@@ -78,7 +78,9 @@ pub async fn patch(
     Ok(Json(with_url(&d.config, inst)))
 }
 
-/// `DELETE /v1/instances/{id}` -> `{ id, status: "deleting" }`
+/// `DELETE /v1/instances/{id}` -> `{ id, status: "deleting" }` as soon as
+/// the delete is recorded; the destroy finishes in the background and the
+/// instance then answers `404`.
 pub async fn delete(
     State(d): State<Arc<Deps>>,
     caller: Caller,
@@ -86,7 +88,7 @@ pub async fn delete(
 ) -> Result<Json<Value>> {
     check_instance_id(&id)?;
     d.lifecycle.delete(caller.workspace_id(), &id).await?;
-    tracing::info!(workspace = %caller.workspace.id, instance = %id, "instance deleted");
+    tracing::info!(workspace = %caller.workspace.id, instance = %id, "instance deleting");
     Ok(Json(
         json!({ "id": id, "status": InstanceStatus::Deleting }),
     ))

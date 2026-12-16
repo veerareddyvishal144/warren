@@ -217,15 +217,37 @@ pub(crate) fn clear_dir(dir: &Path) -> io::Result<()> {
 
 /// Replace `home`'s contents with the tar.gz archive at `src`. Modes are
 /// restored, ownership is not (the caller re-owns the tree when it can).
+///
+/// The archive is unpacked next to the home first and moved in only once it
+/// has been read to the end, so a truncated or corrupt backup leaves the
+/// home as it was instead of empty. `home` itself is never replaced (it may
+/// be a live bind-mount source); its entries are.
 pub(crate) fn restore_blocking(home: &Path, src: &Path) -> io::Result<()> {
     let file = fs::File::open(src)?;
+    let parent = home.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let name = home.file_name().and_then(|n| n.to_str()).unwrap_or("home");
+    let staging = parent.join(format!("{name}.restore-tmp"));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    let unpacked = {
+        let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
+        archive.set_preserve_permissions(true);
+        archive.set_preserve_ownerships(false);
+        archive.set_overwrite(true);
+        archive.set_unpack_xattrs(false);
+        archive.unpack(&staging)
+    };
+    if let Err(e) = unpacked {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
     clear_dir(home)?;
-    let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
-    archive.set_preserve_permissions(true);
-    archive.set_preserve_ownerships(false);
-    archive.set_overwrite(true);
-    archive.set_unpack_xattrs(false);
-    archive.unpack(home)
+    for entry in fs::read_dir(&staging)? {
+        let entry = entry?;
+        fs::rename(entry.path(), home.join(entry.file_name()))?;
+    }
+    fs::remove_dir_all(&staging)
 }
 
 /// `path` is `<instances_dir>/<something>` with only plain components after the prefix.
@@ -569,6 +591,30 @@ mod tests {
 
         assert!(backup_blocking(&root.join("nope"), &archive).is_err());
         assert!(restore_blocking(&home, &root.join("missing.tar.gz")).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_archive_leaves_the_home_untouched() {
+        let root = scratch_dir("restore-corrupt");
+        let home = root.join("home");
+        populate(&home);
+        let archive = root.join("good.tar.gz");
+        backup_blocking(&home, &archive).unwrap();
+        // A truncated copy: valid gzip header, archive cut in the middle.
+        let bytes = fs::read(&archive).unwrap();
+        let truncated = root.join("truncated.tar.gz");
+        fs::write(&truncated, &bytes[..bytes.len() / 2]).unwrap();
+        let before = dir_size_blocking(&home);
+        assert!(restore_blocking(&home, &truncated).is_err());
+        assert_eq!(dir_size_blocking(&home), before, "home kept its contents");
+        assert!(home.join("project/src/main.rs").is_file());
+        assert!(!root.join("home.restore-tmp").exists(), "staging removed");
+        // Garbage that is not gzip at all.
+        let garbage = root.join("garbage.tar.gz");
+        fs::write(&garbage, b"not an archive").unwrap();
+        assert!(restore_blocking(&home, &garbage).is_err());
+        assert!(home.join("project/src/main.rs").is_file());
         fs::remove_dir_all(&root).unwrap();
     }
 

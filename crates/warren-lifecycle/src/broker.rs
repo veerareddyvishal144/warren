@@ -12,8 +12,8 @@
 use std::net::IpAddr;
 
 use warren_core::{
-    BrokerEntry, BrokerRoute, Error, Instance, InstanceSecret, NetworkMode, Result, Runtime,
-    SecretSpec, broker,
+    BrokerEntry, BrokerRoute, Error, Instance, InstanceSecret, InstanceType, NetworkMode, Result,
+    Runtime, SecretSpec, broker,
 };
 
 use crate::manager::Manager;
@@ -64,6 +64,29 @@ impl Manager {
         Ok(())
     }
 
+    /// Refuse a policy the broker could not attribute to the right instance:
+    /// `allowlist`, or secrets in any mode, on a runtime whose instances it
+    /// cannot tell apart by source address (`Runtime::broker_identifies_instances`),
+    /// such as Docker on a macOS host where every container is reached
+    /// through published loopback ports.
+    pub(crate) fn check_broker_identity(
+        &self,
+        rt: &dyn Runtime,
+        kind: InstanceType,
+        mode: NetworkMode,
+        secrets: usize,
+    ) -> Result<()> {
+        if broker::uses_broker(mode, secrets > 0) && !rt.broker_identifies_instances() {
+            return Err(Error::not_supported(format!(
+                "on this host the broker cannot tell {kind} instances apart: they are reached \
+                 through published ports and their traffic shares one source address, so network \
+                 allowlist and secrets are unavailable for type {kind} here; use allow-all or \
+                 deny-all, or run the daemon on a host where instances have their own addresses"
+            )));
+        }
+        Ok(())
+    }
+
     /// `host:port` at which `inst` reaches the broker: the configured
     /// advertise address, else the runtime's host for the instance with the
     /// listen port. `None` without a broker or when the runtime cannot tell.
@@ -101,6 +124,7 @@ impl Manager {
         inst: &mut Instance,
     ) -> Result<()> {
         let secrets = self.deps.store.list_instance_secrets(&inst.id).await?;
+        self.check_broker_identity(rt, inst.kind, inst.network, secrets.len())?;
         let addr = self.broker_addr(rt, inst).await;
         if addr.is_none() && broker::uses_broker(inst.network, !secrets.is_empty()) {
             self.check_broker_policy(inst.network, secrets.len())?;
@@ -139,6 +163,17 @@ impl Manager {
                 return;
             }
         };
+        if ip.is_loopback() || ip.is_unspecified() {
+            // Published-port hosts record every container as 127.0.0.1; one
+            // entry per address would make instances evict each other and
+            // the broker answer with the wrong allowlist and routes.
+            tracing::error!(
+                instance = %inst.id, ip = %ip,
+                "instance address is not its own; not registered with the broker (allowlist and secrets will not work for it)"
+            );
+            registry.unregister(&inst.id);
+            return;
+        }
         registry.register(BrokerEntry {
             instance_id: inst.id.clone(),
             ip,

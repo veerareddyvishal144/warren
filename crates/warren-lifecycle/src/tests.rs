@@ -113,6 +113,19 @@ impl Env {
         }
     }
 
+    /// Wait for a delete, which answers before the destroy, to remove the row.
+    async fn wait_gone(&self, id: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.store.has_instance(id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "instance {id} was not deleted; it is {}",
+                self.store.instance(id).status
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Put an instance straight into the store, as if a previous daemon left it.
     fn seed(&self, status: InstanceStatus) -> Instance {
         let id = ids::new_instance_id();
@@ -1388,7 +1401,7 @@ async fn delete_removes_runtime_backups_and_crons() {
     });
 
     env.mgr.delete(WS, &id).await.unwrap();
-    assert!(!env.store.has_instance(&id));
+    env.wait_gone(&id).await;
     assert!(env.store.backups_for(&id).is_empty());
     assert!(env.store.crons_for(&id).is_empty());
     assert!(!PathBuf::from(&backup.path).exists());
@@ -1405,7 +1418,7 @@ async fn delete_removes_runtime_backups_and_crons() {
     // Any state may be deleted, including failed.
     let failed = env.seed(InstanceStatus::Failed);
     env.mgr.delete(WS, &failed.id).await.unwrap();
-    assert!(!env.store.has_instance(&failed.id));
+    env.wait_gone(&failed.id).await;
 }
 
 #[tokio::test]
@@ -1413,14 +1426,13 @@ async fn delete_failure_keeps_the_record() {
     let env = Env::new();
     let inst = env.create_running().await;
     env.runtime.fail_destroy.store(true, Ordering::SeqCst);
-    let err = env.mgr.delete(WS, &inst.id).await.unwrap_err();
-    assert!(err.is_internal());
-    let after = env.store.instance(&inst.id);
-    assert_eq!(after.status, InstanceStatus::Failed);
+    // The delete is recorded and answered; the failure shows on the row.
+    env.mgr.delete(WS, &inst.id).await.unwrap();
+    let after = env.wait_for(&inst.id, InstanceStatus::Failed).await;
     assert!(after.status_reason.contains("destroy failed"));
     env.runtime.fail_destroy.store(false, Ordering::SeqCst);
     env.mgr.delete(WS, &inst.id).await.unwrap();
-    assert!(!env.store.has_instance(&inst.id));
+    env.wait_gone(&inst.id).await;
 }
 
 // ------------------------------------------------------------------ exec, logs, metrics
@@ -2565,6 +2577,7 @@ async fn allowlist_instance_gets_proxy_env_and_is_registered_while_running() {
     env.mgr.restart(WS, &inst.id).await.unwrap();
     assert!(env.broker.entry(&inst.id).is_some());
     env.mgr.delete(WS, &inst.id).await.unwrap();
+    env.wait_gone(&inst.id).await;
     assert!(
         env.broker.entry(&inst.id).is_none(),
         "deleted: unregistered"
@@ -2931,5 +2944,191 @@ async fn reconcile_and_repair_track_registrations() {
         env.broker
             .calls()
             .contains(&format!("unregister:{}", adopted.id))
+    );
+}
+
+// ------------------------------------------------ delete, busy, restore, sweep
+
+#[tokio::test]
+async fn delete_is_recorded_before_the_destroy_finishes() {
+    let env = Env::new();
+    let inst = env.create_running().await;
+    env.runtime.destroy_delay_ms.store(300, Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    env.mgr.delete(WS, &inst.id).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "delete answers once the status is written, not after the destroy"
+    );
+    assert_eq!(
+        env.store.instance(&inst.id).status,
+        InstanceStatus::Deleting
+    );
+    env.wait_gone(&inst.id).await;
+    assert!(
+        env.runtime
+            .ops_for(&inst.id)
+            .ends_with(&["destroy+storage".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn allowlist_and_secrets_are_refused_when_the_broker_cannot_tell_instances_apart() {
+    let env = Env::new();
+    env.runtime.broker_blind.store(true, Ordering::SeqCst);
+    let err = env
+        .mgr
+        .create(&env.ws, &allowlist(&["api.anthropic.com"], vec![]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, errors::CODE_NOT_SUPPORTED);
+    assert!(err.message.contains("published ports"), "{}", err.message);
+    let err = env
+        .mgr
+        .create(
+            &env.ws,
+            &CreateInstanceRequest {
+                secrets: Some(vec![secret("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL")]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, errors::CODE_NOT_SUPPORTED);
+
+    // allow-all and deny-all are unaffected; a patch into allowlist is refused too.
+    let inst = env.create_running().await;
+    let err = env
+        .mgr
+        .patch(
+            WS,
+            &inst.id,
+            &PatchInstanceRequest {
+                network: Some(NetworkMode::Allowlist),
+                allowed_domains: Some(vec!["api.anthropic.com".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, errors::CODE_NOT_SUPPORTED);
+    let deny = env
+        .create(CreateInstanceRequest {
+            network: Some(NetworkMode::DenyAll),
+            ..Default::default()
+        })
+        .await;
+    env.wait_for(&deny.id, InstanceStatus::Running).await;
+}
+
+#[tokio::test]
+async fn a_running_command_keeps_the_idle_sweep_off() {
+    let env = Env::new();
+    let inst = env
+        .create(CreateInstanceRequest {
+            auto_sleep: Some(true),
+            idle_timeout_seconds: Some(300),
+            ..Default::default()
+        })
+        .await;
+    env.wait_for(&inst.id, InstanceStatus::Running).await;
+    env.clock.advance(1000);
+    env.runtime.exec_delay_ms.store(300, Ordering::SeqCst);
+    let mgr = env.mgr.clone();
+    let id = inst.id.clone();
+    let exec = tokio::spawn(async move {
+        mgr.exec(
+            WS,
+            &id,
+            &ExecRequest {
+                command: "sleep 1".into(),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    env.mgr.idle_sweep().await;
+    assert_eq!(
+        env.store.instance(&inst.id).status,
+        InstanceStatus::Running,
+        "an instance with a command in flight is not put to sleep"
+    );
+    let out = exec.await.unwrap().unwrap();
+    assert_eq!(out.exit_code, 0);
+    // The idle clock restarted when the command finished.
+    env.mgr.idle_sweep().await;
+    assert_eq!(env.store.instance(&inst.id).status, InstanceStatus::Running);
+    env.clock.advance(301);
+    env.mgr.idle_sweep().await;
+    assert_eq!(
+        env.store.instance(&inst.id).status,
+        InstanceStatus::Sleeping
+    );
+}
+
+#[tokio::test]
+async fn restore_goes_through_restoring_and_a_failure_marks_failed() {
+    let env = Env::new();
+    let inst = env.create_running().await;
+    let b = env.mgr.backup(WS, &inst.id, "").await.unwrap();
+    assert!(PathBuf::from(&b.path).exists());
+    assert!(!PathBuf::from(format!("{}.partial", b.path)).exists());
+
+    env.runtime.fail_restore.store(true, Ordering::SeqCst);
+    let err = env.mgr.restore(WS, &inst.id, &b.id).await.unwrap_err();
+    assert!(err.is_internal());
+    let after = env.store.instance(&inst.id);
+    assert_eq!(after.status, InstanceStatus::Failed);
+    assert!(
+        after.status_reason.contains("restore failed"),
+        "{}",
+        after.status_reason
+    );
+    assert!(!env.runtime.is_running(&inst.id));
+
+    // A failed instance can be restored again; it ends stopped, naming the backup.
+    env.runtime.fail_restore.store(false, Ordering::SeqCst);
+    let restored = env.mgr.restore(WS, &inst.id, &b.id).await.unwrap();
+    assert_eq!(restored.status, InstanceStatus::Stopped);
+    assert!(restored.status_reason.contains(&b.id));
+    assert!(!InstanceStatus::Restoring.awake());
+}
+
+#[tokio::test]
+async fn reconcile_fails_an_interrupted_restore() {
+    let env = Env::new();
+    let inst = env.seed(InstanceStatus::Restoring);
+    env.mgr.reconcile().await.unwrap();
+    let after = env.store.instance(&inst.id);
+    assert_eq!(after.status, InstanceStatus::Failed);
+    assert!(
+        after.status_reason.contains("restoring"),
+        "{}",
+        after.status_reason
+    );
+}
+
+#[tokio::test]
+async fn backup_orphans_are_swept() {
+    let env = Env::new();
+    let inst = env.create_running().await;
+    let b = env.mgr.backup(WS, &inst.id, "keep").await.unwrap();
+    let dir = env.data_dir.join("backups").join(&inst.id);
+    let stray = dir.join("deadbeefdeadbeef.tar.gz");
+    let partial = dir.join("cafecafecafecafe.tar.gz.partial");
+    std::fs::write(&stray, b"no row refers to me").unwrap();
+    std::fs::write(&partial, b"half written").unwrap();
+    let gone_dir = env.data_dir.join("backups").join("zz99nothere");
+    std::fs::create_dir_all(&gone_dir).unwrap();
+    std::fs::write(gone_dir.join("x.tar.gz"), b"orphan").unwrap();
+
+    env.mgr.sweep_backup_orphans().await;
+    assert!(PathBuf::from(&b.path).exists(), "the recorded backup stays");
+    assert!(!stray.exists(), "an archive without a row is removed");
+    assert!(!partial.exists(), "a partial archive is removed");
+    assert!(
+        !gone_dir.exists(),
+        "backups of a vanished instance are removed"
     );
 }

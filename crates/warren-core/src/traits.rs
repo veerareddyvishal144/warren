@@ -129,6 +129,16 @@ pub trait Runtime: Send + Sync {
     async fn broker_host(&self, _inst: &Instance) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Whether the broker can tell this runtime's instances apart by the
+    /// source address of their connections, which is how it finds the
+    /// allowlist and the secret routes of the caller. False when the host
+    /// reaches instances through published loopback ports (Docker on a Mac):
+    /// every instance would register under the same address and their
+    /// traffic arrives from the engine's NAT, so `allowlist` and secrets are
+    /// refused for the type with `not_supported`. True by default.
+    fn broker_identifies_instances(&self) -> bool {
+        true
+    }
     /// Prepare persistent storage and the runtime object without starting it.
     /// Must set `inst.storage_path` and `inst.runtime_ref`.
     async fn create(&self, inst: &mut Instance, tpl: &Template) -> Result<()>;
@@ -296,6 +306,9 @@ pub trait Lifecycle: Send + Sync {
     async fn stop(&self, workspace_id: &str, id: &str) -> Result<Instance>;
     async fn sleep(&self, workspace_id: &str, id: &str) -> Result<Instance>;
     async fn restart(&self, workspace_id: &str, id: &str) -> Result<Instance>;
+    /// Mark the instance `deleting` and return; the runtime object, the disk,
+    /// the backups and every record are removed on a detached task. A destroy
+    /// failure leaves the row `Failed` with the reason, to be deleted again.
     async fn delete(&self, workspace_id: &str, id: &str) -> Result<()>;
     async fn resize(&self, workspace_id: &str, id: &str, shape: &ShapeRequest) -> Result<Instance>;
     async fn update(

@@ -76,10 +76,16 @@ place to produce them.
 With the smolvm engine each instance is a hardware-isolated microVM with its
 own Linux kernel, which is a stronger boundary than a container and a weaker
 operational record than Firecracker (see [compare.md](compare.md)). The egress
-rules Warren installs with iptables on Linux hosts do not exist on a Mac; use
-`network: allowlist` and the broker for per-instance egress control. Memory
-checkpoints and live branching are smolvm features the Docker API does not
-expose; sleep stops the microVM and keeps its disk, as on Docker Desktop.
+rules Warren installs with iptables on Linux hosts do not exist on a Mac, and
+neither does per-instance egress control for Linux instances there: the daemon
+reaches each container through published loopback ports, so the broker cannot
+tell one container from another by the address its traffic comes from, and
+`network: allowlist` and secrets are refused for type `default` on a Mac with
+`not_supported`. `allow-all` and `deny-all` (the internal network, no route
+out) work; `mac` instances keep the allowlist and secrets, since each VM has an
+address of its own. Memory checkpoints and live branching are smolvm features
+the Docker API does not expose; sleep stops the microVM and keeps its disk, as
+on Docker Desktop.
 
 ## Measured here
 

@@ -60,7 +60,7 @@ Timestamps are unix seconds; zero-valued ones are omitted. `url` is derived from
 | `failed` | The runtime could not start or run it; see `status_reason` | disk only | no |
 | `deleting`, `deleted` | Being destroyed, then gone | nothing | no |
 
-Every action returns immediately with the transitional status; poll `GET /v1/instances/{id}` for the final one. Lists are newest first. "Counts as awake" is what the optional awake quota counts ([quotas.md](quotas.md)).
+`create` and `delete` answer at once with `provisioning` and `deleting` and finish in the background; every other action completes before it answers, so the status in its response is the resulting one (`stopped`, `running`, `sleeping`). An action that outlasts the API deadline (60 s) answers `504 timeout` and keeps running on the daemon; poll `GET /v1/instances/{id}` for the outcome. Lists are newest first. "Counts as awake" is what the optional awake quota counts ([quotas.md](quotas.md)).
 
 ## Create
 

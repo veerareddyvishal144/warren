@@ -151,12 +151,12 @@ label.check { display: flex; align-items: center; gap: 8px; }
 .badge.st-running { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
 .badge.st-sleeping, .badge.st-stopped { background: var(--code-bg); color: var(--muted); }
 .badge.st-provisioning, .badge.st-starting, .badge.st-restarting, .badge.st-updating,
-.badge.st-stopping, .badge.st-waking, .badge.st-deleting {
+.badge.st-stopping, .badge.st-waking, .badge.st-restoring, .badge.st-deleting {
   background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn);
 }
 .badge.st-failed { background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); }
 .busy .badge.st-provisioning, .busy .badge.st-starting, .busy .badge.st-restarting, .busy .badge.st-updating,
-.busy .badge.st-stopping, .busy .badge.st-waking, .busy .badge.st-deleting { animation: pulse 1.6s ease-in-out infinite; }
+.busy .badge.st-stopping, .busy .badge.st-waking, .busy .badge.st-restoring, .busy .badge.st-deleting { animation: pulse 1.6s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: 0.55; } }
 @media (prefers-reduced-motion: reduce) { .busy .badge { animation: none; } }
 

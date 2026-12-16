@@ -55,15 +55,17 @@ pub enum GatewayInjection {
 
 /// Make sure the tree at `rootfs_dir` has a gateway at [`GUEST_INIT`]
 /// (`/usr/local/bin/warren-gateway`), the path the kernel command line boots.
-/// A regular file already there is kept (symlinks are followed as the host
-/// sees them, so a relative link inside the image counts); otherwise
-/// `gateway_bin` is copied in with mode 0755, creating directories and
-/// replacing a dangling link. With no binary configured and none in the image
-/// the VM could never serve the API, so that is `not_supported` and names
+/// The path is resolved as the guest will resolve it
+/// ([`rootfs::resolve_in_root`]: symlinks followed inside the tree only, so
+/// a relative link to a file inside the image counts and a link to `/etc` on
+/// the host does not); a regular file there is kept. Otherwise `gateway_bin`
+/// is copied in with mode 0755, creating directories and replacing a dangling
+/// link at the leaf. With no binary configured and none in the image the VM
+/// could never serve the API, so that is `not_supported` and names
 /// `--gateway-bin`.
 pub fn ensure_gateway(rootfs_dir: &Path, gateway_bin: Option<&Path>) -> Result<GatewayInjection> {
-    let target = rootfs::guest_to_host(rootfs_dir, GUEST_INIT);
-    if std::fs::metadata(&target).is_ok_and(|m| m.is_file()) {
+    let present = rootfs::resolve_in_root(rootfs_dir, GUEST_INIT)?;
+    if std::fs::symlink_metadata(&present).is_ok_and(|m| m.is_file()) {
         return Ok(GatewayInjection::AlreadyPresent);
     }
     let Some(bin) = gateway_bin else {
@@ -78,14 +80,13 @@ pub fn ensure_gateway(rootfs_dir: &Path, gateway_bin: Option<&Path>) -> Result<G
             bin.display()
         )));
     }
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| Error::internal(format!("mkdir {}: {e}", parent.display())))?;
-    }
-    if std::fs::symlink_metadata(&target).is_ok() {
-        std::fs::remove_file(&target)
-            .map_err(|e| Error::internal(format!("remove {}: {e}", target.display())))?;
-    }
+    let (parent, leaf) = rootfs::resolve_parent_in_root(rootfs_dir, GUEST_INIT)?;
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| Error::internal(format!("mkdir {}: {e}", parent.display())))?;
+    let target = parent.join(leaf);
+    // A dangling link or anything else at the leaf goes; the copy below must
+    // land in the tree, not wherever a link would have pointed.
+    rootfs::remove_leaf(&target)?;
     std::fs::copy(bin, &target).map_err(|e| {
         Error::internal(format!(
             "copy {} to {}: {e}",
@@ -109,7 +110,7 @@ pub fn render_wrap(command: &[String]) -> String {
 /// Write [`WRAP_FILE`] (mode 0644) into an exported root directory, replacing
 /// anything the image had at that path.
 pub fn write_wrap_file(rootfs_dir: &Path, command: &[String]) -> Result<()> {
-    rootfs::write_file(&rootfs_dir.join(WRAP_FILE), &render_wrap(command), 0o644)
+    rootfs::write_file(rootfs_dir, WRAP_FILE, &render_wrap(command), 0o644)
 }
 
 #[cfg(test)]
@@ -222,6 +223,54 @@ mod tests {
         assert!(std::fs::symlink_metadata(&target).unwrap().is_file());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "daemon gateway");
         assert_eq!(mode(&target), 0o755);
+    }
+
+    #[test]
+    fn never_writes_outside_the_tree_through_a_linked_bin_dir() {
+        let tmp = TempDir::new("fc-inject-escape");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let dir = tree(&tmp, "hostile");
+        std::fs::create_dir_all(dir.join("usr/local")).unwrap();
+        // `usr/local/bin -> /outside`: on the host that is a directory the
+        // daemon (root, in production) could write anything into.
+        std::os::unix::fs::symlink(&outside, dir.join("usr/local/bin")).unwrap();
+        let bin = tmp.path().join("warren-gateway");
+        std::fs::write(&bin, "daemon gateway").unwrap();
+        assert_eq!(
+            ensure_gateway(&dir, Some(&bin)).unwrap(),
+            GatewayInjection::Injected
+        );
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            0,
+            "nothing was written outside the image tree"
+        );
+        // The copy went where the guest will find it through its own link:
+        // the absolute target taken relative to the tree.
+        let mapped = dir.join(outside.strip_prefix("/").unwrap());
+        let landed = mapped.join("warren-gateway");
+        assert_eq!(std::fs::read_to_string(&landed).unwrap(), "daemon gateway");
+        assert_eq!(mode(&landed), 0o755);
+        assert_eq!(
+            ensure_gateway(&dir, None).unwrap(),
+            GatewayInjection::AlreadyPresent
+        );
+        // The same for `etc -> /etc` and the wrap file.
+        let dir = tmp.path().join("hostile-etc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("etc")).unwrap();
+        write_wrap_file(&dir, &["/bin/sh".to_string()]).unwrap();
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_to_string(mapped_in(&dir, &outside).join("warren.wrap.json")).unwrap(),
+            "[\"/bin/sh\"]\n"
+        );
+    }
+
+    /// `outside`, an absolute host path, as the resolver maps it under `dir`.
+    fn mapped_in(dir: &Path, outside: &Path) -> PathBuf {
+        dir.join(outside.strip_prefix("/").unwrap())
     }
 
     #[test]

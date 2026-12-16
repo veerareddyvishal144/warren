@@ -41,6 +41,7 @@ export type InstanceStatus =
   | "updating"
   | "sleeping"
   | "waking"
+  | "restoring"
   | "failed"
   | "deleting"
   | "deleted";

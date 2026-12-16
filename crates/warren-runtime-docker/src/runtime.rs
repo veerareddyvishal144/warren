@@ -471,6 +471,13 @@ impl Runtime for DockerRuntime {
             .map(|ip| ip.to_string()))
     }
 
+    /// With published ports (the default on macOS hosts) every container is
+    /// recorded as `127.0.0.1` and its traffic reaches the host from the
+    /// engine's NAT, so the broker could not tell one instance from another.
+    fn broker_identifies_instances(&self) -> bool {
+        !self.cfg.docker_publish_ports
+    }
+
     async fn create(&self, inst: &mut Instance, tpl: &Template) -> Result<()> {
         self.create_with(inst, tpl, None).await
     }
