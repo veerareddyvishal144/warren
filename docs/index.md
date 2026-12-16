@@ -11,6 +11,7 @@ Warren is free software you host yourself, Apache-2.0, with no billing and no me
 | [Install](install.md) | Getting the `warren` binary and its runtime on a Mac or a Linux host. |
 | [Quickstart](quickstart.md) | `warren up`, the first instance, exec, files, the terminal, sleep and wake. |
 | [Run](run.md) | `warren run -- <command>`: a coding agent (Claude Code, Codex) inside a fresh instance; `warren connect` for MCP clients. |
+| [T3 Code](t3code.md) | `warren t3 up`: a whole T3 Code server (environment) inside a sandboxed `warren-t3` instance; pairing through the edge or T3 Connect. |
 | [Concepts](concepts.md) | Instance, template, session and response, workspace, awake quota; two planes one key; derivable URLs. |
 | [For coding agents](for-agents.md) | A prompt to paste into a coding agent, and how to feed it `llms.txt`. |
 | [How it compares](compare.md) | Warren next to Claude Code's `/sandbox`, Docker Sandboxes, the cloud Linux sandboxes, Daytona macOS and DIY Tart or Lume, with sources, and where Warren is behind. |

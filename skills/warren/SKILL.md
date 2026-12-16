@@ -22,6 +22,7 @@ MCP: `create_instance` with `template` and optionally `type`, `name`, `cpu`, `me
 |---|---|---|
 | `warren-base` | `default` (gVisor container) or `vm` (Firecracker) | Debian 12, Node, Python 3, git, build tools; user `agent`, home `/home/agent`, passwordless sudo |
 | `warren-claude` | `default` or `vm` | `warren-base` plus the `claude`, `codex` and `opencode` CLIs; put provider keys in `env` |
+| `warren-t3` | `default` only | `warren-claude` plus a T3 Code server on port 3773 (state in `~/.t3`): one T3 Code environment in the sandbox; use `warren t3 up`, not MCP chat (see docs/t3code.md) |
 | `warren-macos` | `mac` | A macOS VM on an Apple silicon Mac; user `lume`, home `/Users/lume`; the template alone implies the type |
 
 Shapes are `cpu/memory` in vCPU/GB: 2/4, 4/8, 4/16, 4/32 (`mac` needs at least 4 GB). Use `auto_sleep: true` unless a server must stay up. Credentials for tools inside the instance go in `env` at create time; never put the Warren API key in an instance.

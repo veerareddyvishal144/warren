@@ -304,11 +304,33 @@ impl Config {
                 scope: TemplateScope::System,
                 image_ref: img("claude"),
                 default_port: GATEWAY_PORT,
-                mount_path: home,
+                mount_path: home.clone(),
                 agent: false,
                 description: "The plain Linux computer with the Claude Code, Codex and OpenCode CLIs installed; drive them over exec or the terminal. No Agent API.".into(),
-                types: all,
+                types: all.clone(),
                 default_shape: Shape { cpu: 2, memory: 4, disk: 6 },
+                revision: 1,
+                ..Default::default()
+            },
+            Template {
+                name: "warren-t3".into(),
+                scope: TemplateScope::System,
+                image_ref: img("t3"),
+                // The bare instance URL lands on the T3 Code server; the gateway
+                // stays on GATEWAY_PORT (readiness and <id>-3737 still reach it).
+                default_port: T3_PORT,
+                mount_path: home,
+                agent: false,
+                description: "A Linux computer with the Claude Code, Codex and OpenCode CLIs and a T3 Code server on port 3773 (state in ~/.t3): one T3 Code environment in a sandbox. See `warren t3 up`.".into(),
+                // default only: the server is started by the image entrypoint in
+                // gateway wrap mode, which Firecracker init mode does not run
+                // for system images (no wrap file is written for them).
+                types: vec![InstanceType::Default],
+                default_shape: Shape { cpu: 2, memory: 4, disk: 12 },
+                env: BTreeMap::from([
+                    ("T3CODE_HOME".to_string(), "/home/agent/.t3".to_string()),
+                    ("T3CODE_PORT".to_string(), T3_PORT.to_string()),
+                ]),
                 revision: 1,
                 ..Default::default()
             },
@@ -418,6 +440,26 @@ mod tests {
         );
         assert_eq!(c.parse_host("[::1]:7337"), HostKind::Root);
         assert_eq!(c.parse_host("other.example.com"), HostKind::Root);
+    }
+
+    #[test]
+    fn t3_template_lands_on_the_t3_port_with_persistent_state() {
+        let c = Config::default();
+        let t = c
+            .system_templates()
+            .into_iter()
+            .find(|t| t.name == "warren-t3")
+            .expect("warren-t3 is in the catalog");
+        assert_eq!(t.image_ref, format!("warren/t3:{}", c.image_tag));
+        assert_eq!(t.default_port, T3_PORT);
+        assert_eq!(t.mount_path, "/home/agent");
+        assert!(!t.agent);
+        assert_eq!(t.types, vec![InstanceType::Default]);
+        assert_eq!(t.env.get("T3CODE_HOME").unwrap(), "/home/agent/.t3");
+        assert_eq!(t.env.get("T3CODE_PORT").unwrap(), "3773");
+        // The default shape must normalize.
+        let s = crate::shapes::normalize(None, Some(&t), InstanceType::Default).unwrap();
+        assert_eq!(s, t.default_shape);
     }
 
     #[test]

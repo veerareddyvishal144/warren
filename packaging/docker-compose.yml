@@ -8,7 +8,7 @@
 #   - Docker, with the socket at /var/run/docker.sock
 #   - gVisor registered as the `runsc` runtime in the host's dockerd (sudo scripts/install-gvisor.sh);
 #     without it default instances fall back to runc (set WARREN_RUNTIME=runsc to refuse that)
-#   - the template images warren/base, warren/agent, warren/opencode with WARREN_IMAGE_TAG,
+#   - the template images warren/base, warren/agent, warren/opencode, warren/claude, warren/t3 with WARREN_IMAGE_TAG,
 #     built on the host: WARREN_GATEWAY_BIN=<static gateway> scripts/build-images.sh
 #   - the data directory, mounted at the same path inside the container (see volumes)
 # The vm (Firecracker) and mac (Lume) instance types are not available from a container.

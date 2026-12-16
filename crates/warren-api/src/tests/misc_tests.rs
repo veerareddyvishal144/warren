@@ -46,7 +46,8 @@ async fn templates_catalog_register_pin_and_delete() {
             "warren-agent",
             "warren-base",
             "warren-claude",
-            "warren-opencode"
+            "warren-opencode",
+            "warren-t3"
         ]
     );
     let (status, v) = h
@@ -119,6 +120,7 @@ async fn templates_catalog_register_pin_and_delete() {
             "warren-base",
             "warren-claude",
             "warren-opencode",
+            "warren-t3",
             "my-tool"
         ],
         "system first, then workspace"

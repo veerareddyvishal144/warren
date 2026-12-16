@@ -66,7 +66,7 @@ impl InstanceIdArgs {
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct CreateInstanceArgs {
-    /// Template name, optionally pinned as "name@revision". Default "warren-base" (plain Linux: Node, Python, git, browser terminal, files API, no agent). "warren-agent" adds the built-in chat agent so `chat` works; "warren-opencode" runs OpenCode. Use `list_templates` for the full catalog.
+    /// Template name, optionally pinned as "name@revision". Default "warren-base" (plain Linux: Node, Python, git, browser terminal, files API, no agent). "warren-agent" adds the built-in chat agent so `chat` works; "warren-opencode" runs OpenCode; "warren-t3" is a T3 Code environment (Linux `default` type, T3 server on port 3773; see `warren t3`). Use `list_templates` for the full catalog.
     pub template: Option<String>,
     /// Isolation type: "default" (gVisor container), "vm" (Firecracker microVM) or "mac" (macOS virtual machine on an Apple silicon host; at most two run per host, so a full host answers 409 host_capacity_reached; sleep suspends the VM and keeps its memory, so processes survive sleep). Default "default".
     #[serde(rename = "type")]

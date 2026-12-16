@@ -2,7 +2,7 @@
 
 Every Warren instance is a container (or microVM) started from a template
 image. This directory documents the contract those images follow, so that the
-built-in images (`images/base`, `images/agent`, `images/opencode`) and any
+built-in images (`images/base`, `images/agent`, `images/opencode`, `images/claude`, `images/t3`) and any
 workspace template registered through `POST /v1/templates` behave the same way
 towards the daemon, the edge and the gateway.
 
@@ -14,10 +14,11 @@ towards the daemon, the edge and the gateway.
 | `warren/agent:<tag>` | `warren-agent` | `openai` | The built-in agent: chat, shell and file tools on any OpenAI-compatible model. |
 | `warren/opencode:<tag>` | `warren-opencode` | `command` | OpenCode, the open-source coding agent, behind the Agent API. |
 | `warren/claude:<tag>` | `warren-claude` | none | Claude Code, Codex CLI and OpenCode preinstalled for the `agent` user; drive them over exec or `warren run`. |
+| `warren/t3:<tag>` | `warren-t3` | none | `warren/claude` plus a T3 Code server: the gateway entrypoint wraps `t3 serve` (started as `agent` by `t3/entrypoint.sh`) on 3773, the template's `default_port`; state under `~/.t3`. Type `default` only. See `docs/t3code.md`. |
 
 `<tag>` is `WARREN_IMAGE_TAG` (default `dev`); the daemon's `image_tag` config
 must match. `warren/agent`, `warren/opencode` and `warren/claude` derive from `warren/base` of
-the same tag. Build all three with `scripts/build-images.sh` (see below).
+the same tag, and `warren/t3` from `warren/claude`. Build them all with `scripts/build-images.sh` (see below).
 
 ## The contract
 

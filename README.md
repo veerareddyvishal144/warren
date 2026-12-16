@@ -127,6 +127,7 @@ Every crate depends on `warren-core` and nothing else in the workspace; `warrend
 - **MCP server** for Claude Code, Codex, Cursor, Claude Desktop and Windsurf: [mcp/README.md](mcp/README.md). Caret workspaces target a template by name (`warren.template: warren-macos`).
 - **Rust SDK** (`warren-sdk`), one-file **Python** and **TypeScript** clients ([sdk/python](sdk/python/README.md), [sdk/typescript](sdk/typescript/README.md)), and a **dashboard** at the root host.
 - **For coding agents**: a prompt to paste in [docs/for-agents.md](docs/for-agents.md), a Claude Code skill (`warren skill install`) and an index in [docs/llms.txt](docs/llms.txt).
+- **T3 Code**: `warren t3 up` runs a whole T3 Code server inside a `warren-t3` instance (Claude Code, Codex and OpenCode providers included, state in `~/.t3`) — one sandboxed T3 environment paired through a Warren signed URL for web, or T3 Connect for desktop/mobile. See [docs/t3code.md](docs/t3code.md).
 
 ## Status
 

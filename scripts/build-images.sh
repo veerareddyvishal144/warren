@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build the built-in template images: warren/base, warren/agent, warren/opencode, warren/claude.
+# Build the built-in template images: warren/base, warren/agent, warren/opencode, warren/claude, warren/t3.
 #
 # Usage:
-#   scripts/build-images.sh [base|agent|opencode|claude ...]     (default: all four, in that order)
+#   scripts/build-images.sh [base|agent|opencode|claude|t3 ...]  (default: all five, in that order)
 #
 # Environment:
 #   WARREN_IMAGE_TAG            tag for every image (default: dev); the daemon's image_tag must match
@@ -12,6 +12,7 @@
 #   WARREN_OPENCODE_VERSION     opencode-ai npm version or dist-tag for the opencode and claude images (default: latest)
 #   WARREN_CLAUDE_CODE_VERSION  @anthropic-ai/claude-code npm version or dist-tag for the claude image (default: latest)
 #   WARREN_CODEX_VERSION        @openai/codex npm version or dist-tag for the claude image (default: latest)
+#   WARREN_T3CODE_VERSION       t3 release for the t3 image (default: the version pinned in images/t3/Dockerfile)
 #   WARREN_DOCKER_BUILD_ARGS    extra flags for every docker build, e.g. "--pull --no-cache"
 #   WARREN_BASE_SIZE_LIMIT_MB   size budget of warren/base (default: 700); exceeding it prints a warning
 #
@@ -32,7 +33,7 @@ TAG="${WARREN_IMAGE_TAG:-dev}"
 IMAGES_DIR="$ROOT/images"
 STAGED="$IMAGES_DIR/.build/warren-gateway"
 SIZE_LIMIT_MB="${WARREN_BASE_SIZE_LIMIT_MB:-700}"
-ALL_IMAGES=(base agent opencode claude)
+ALL_IMAGES=(base agent opencode claude t3)
 
 log() { printf '[build-images] %s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -45,7 +46,7 @@ else
 fi
 for name in "${SELECTED[@]}"; do
     case "$name" in
-        base|agent|opencode|claude) [ -f "$IMAGES_DIR/$name/Dockerfile" ] || die "missing $IMAGES_DIR/$name/Dockerfile" ;;
+        base|agent|opencode|claude|t3) [ -f "$IMAGES_DIR/$name/Dockerfile" ] || die "missing $IMAGES_DIR/$name/Dockerfile" ;;
         *) die "unknown image '$name' (expected: ${ALL_IMAGES[*]})" ;;
     esac
 done
@@ -110,6 +111,13 @@ build_one() {
             if [ "$name" = claude ]; then
                 [ -n "${WARREN_CLAUDE_CODE_VERSION:-}" ] && args+=(--build-arg "CLAUDE_CODE_VERSION=$WARREN_CLAUDE_CODE_VERSION")
                 [ -n "${WARREN_CODEX_VERSION:-}" ] && args+=(--build-arg "CODEX_VERSION=$WARREN_CODEX_VERSION")
+            fi
+            ;;
+        t3)
+            docker image inspect "warren/claude:$TAG" >/dev/null 2>&1 \
+                || die "warren/claude:$TAG is not available locally; build it first (scripts/build-images.sh claude)"
+            if [ -n "${WARREN_T3CODE_VERSION:-}" ]; then
+                args+=(--build-arg "T3CODE_VERSION=$WARREN_T3CODE_VERSION")
             fi
             ;;
     esac

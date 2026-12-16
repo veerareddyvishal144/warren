@@ -90,7 +90,7 @@ pub async fn shell(ctx: &Ctx, args: ShellArgs) -> Result<i32, Failure> {
 pub fn instance_target(ctx: &Ctx, inst: &Value) -> Result<PtyTarget, Failure> {
     let id = str_field(inst, "id");
     let status = str_field(inst, "status");
-    let url = str_field(inst, "url");
+    let url = gateway_instance_url(inst);
     if status == "stopped" {
         return Err(Failure::Api(Error::conflict(format!(
             "instance {id} is stopped; start it with 'warren instances start {id}'"
@@ -102,7 +102,7 @@ pub fn instance_target(ctx: &Ctx, inst: &Value) -> Result<PtyTarget, Failure> {
         ))));
     }
     let key = ctx.settings.api_key.as_deref().unwrap_or_default();
-    edge_target(url, &ctx.settings.api_url, key)
+    edge_target(&url, &ctx.settings.api_url, key)
 }
 
 /// The target for an instance through the edge: the instance URL's host in
@@ -544,6 +544,24 @@ fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
+/// The gateway URL for an instance object: `url` rewritten to the explicit
+/// `<id>-3737` host when the template's default port is a service port. The
+/// PTY lives on the gateway, which always listens on 3737; the rewrite
+/// itself is `warren_sdk::Client::gateway_url`, the one implementation.
+pub fn gateway_instance_url(inst: &Value) -> String {
+    let parsed = warren_core::Instance {
+        id: str_field(inst, "id").to_string(),
+        url: str_field(inst, "url").to_string(),
+        default_port: inst
+            .get("default_port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(warren_core::GATEWAY_PORT),
+        ..Default::default()
+    };
+    warren_sdk::Client::gateway_url(&parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +603,27 @@ mod tests {
         .unwrap();
         assert_eq!(t.url, "wss://ab12cd34ef.warren.example.com/v1/pty");
         assert_eq!(t.connect_to, Some(("warren.example.com".to_string(), 443)));
+
+        // A service default port (warren-t3 on 3773): the PTY target is the
+        // gateway host, not the bare URL.
+        let t3_inst = serde_json::json!({
+            "id": "ab12cd34ef",
+            "url": "http://ab12cd34ef.warren.localhost:7337",
+            "default_port": 3773,
+        });
+        assert_eq!(
+            gateway_instance_url(&t3_inst),
+            "http://ab12cd34ef-3737.warren.localhost:7337"
+        );
+        let plain_inst = serde_json::json!({
+            "id": "ab12cd34ef",
+            "url": "http://ab12cd34ef.warren.localhost:7337",
+            "default_port": 3737,
+        });
+        assert_eq!(
+            gateway_instance_url(&plain_inst),
+            "http://ab12cd34ef.warren.localhost:7337"
+        );
 
         let g = gateway_target("http://127.0.0.1:38737", "tok").unwrap();
         assert_eq!(g.url, "ws://127.0.0.1:38737/v1/pty");

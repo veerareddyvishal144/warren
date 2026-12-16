@@ -1025,20 +1025,40 @@ class Warren(_Http):
             netloc += ":%d" % parts.port
         return "%s://%s" % (parts.scheme, netloc)
 
+    @staticmethod
+    def _gateway_url(inst: Dict[str, Any]) -> str:
+        """The instance's gateway URL: ``inst["url"]`` rewritten to the explicit
+        ``<id>-3737`` host when the template's default port is a service port
+        (the gateway always listens on 3737; the bare URL is the service)."""
+        url = inst.get("url") or ""
+        iid = inst.get("id") or ""
+        if not url or not iid or inst.get("default_port") in (None, 3737):
+            return url
+        parts = urllib.parse.urlsplit(url)
+        labels = (parts.hostname or "").split(".")
+        if not labels or labels[0] != iid:
+            return url
+        labels[0] = "%s-3737" % iid
+        netloc = ".".join(labels)
+        if parts.port:
+            netloc += ":%d" % parts.port
+        return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
     def agent(self, instance: Union[Instance, str], timeout: Optional[float] = 600.0) -> "Agent":
         """An :class:`Agent` for an instance, using this client's key.
 
-        ``instance`` is the instance object (its ``url`` is used), an instance
-        URL, or an instance id (looked up with :meth:`get_instance`).
+        ``instance`` is the instance object (its gateway URL is derived from
+        ``url``), an instance URL, or an instance id (looked up with
+        :meth:`get_instance`).
         """
         if isinstance(instance, dict):
-            url = instance.get("url") or ""
+            url = self._gateway_url(instance)
             if not url:
                 raise WarrenError("invalid_request", "instance object has no url")
         elif isinstance(instance, str) and instance.startswith(("http://", "https://")):
             url = instance
         elif isinstance(instance, str) and instance:
-            url = self.get_instance(instance).get("url") or self.instance_url(instance)
+            url = self._gateway_url(self.get_instance(instance)) or self.instance_url(instance)
         else:
             raise WarrenError("invalid_request", "instance must be an instance object, URL or id")
         return Agent(url, self.api_key, timeout=timeout)

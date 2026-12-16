@@ -196,11 +196,19 @@ fn exec(command: &str) -> ExecRequest {
     }
 }
 
-/// Exec as uid 1000 so files written into the bind mount stay removable by the test user.
-fn exec_as_agent(command: &str) -> ExecRequest {
+/// Exec as the user that owns the instance's bind-mounted home on the host:
+/// the user running the tests. The built-in images' `agent` is uid 1000, which
+/// matches the documented dev host but not every CI runner, and only the
+/// home's owner can write into the mount (and remove what it wrote).
+/// Alpine has no such account, hence the numeric ids.
+fn exec_as_home_owner(f: &Fixture, command: &str) -> ExecRequest {
+    use std::os::unix::fs::MetadataExt;
+    let owner = fs::metadata(&f.data_dir)
+        .map(|m| (m.uid(), m.gid()))
+        .unwrap_or((1000, 1000));
     ExecRequest {
         command: command.into(),
-        user: "1000:1000".into(),
+        user: format!("{}:{}", owner.0, owner.1),
         ..Default::default()
     }
 }
@@ -761,7 +769,10 @@ async fn lifecycle(f: &Fixture, tpl: &Template, inst: &mut Instance) -> Result<(
     let res = run(
         rt,
         inst,
-        exec_as_agent("head -c 4096 /dev/zero > /home/agent/blob && ls -l /home/agent/blob"),
+        exec_as_home_owner(
+            f,
+            "head -c 4096 /dev/zero > /home/agent/blob && ls -l /home/agent/blob",
+        ),
     )
     .await?;
     ensure!(
@@ -946,7 +957,12 @@ async fn recreate_keeps_the_storage() {
         rt.start(&mut inst)
             .await
             .map_err(|e| format!("start: {e}"))?;
-        run(rt, &inst, exec_as_agent("echo marker > /home/agent/marker")).await?;
+        run(
+            rt,
+            &inst,
+            exec_as_home_owner(&f, "echo marker > /home/agent/marker"),
+        )
+        .await?;
         rt.stop(&inst, Duration::from_secs(2))
             .await
             .map_err(|e| format!("stop: {e}"))?;
@@ -1006,7 +1022,10 @@ async fn clone_backup_and_restore_through_containers() {
         run(
             rt,
             &src,
-            exec_as_agent("mkdir -p /home/agent/work && echo v1 > /home/agent/work/file"),
+            exec_as_home_owner(
+                &f,
+                "mkdir -p /home/agent/work && echo v1 > /home/agent/work/file",
+            ),
         )
         .await?;
         // A root-only directory, as the gateway leaves behind: an unprivileged
@@ -1055,7 +1074,10 @@ async fn clone_backup_and_restore_through_containers() {
         run(
             rt,
             &src,
-            exec_as_agent("echo v2 > /home/agent/work/file && echo extra > /home/agent/extra"),
+            exec_as_home_owner(
+                &f,
+                "echo v2 > /home/agent/work/file && echo extra > /home/agent/extra",
+            ),
         )
         .await?;
         rt.stop(&src, Duration::from_secs(2))

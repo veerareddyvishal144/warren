@@ -64,11 +64,15 @@ impl SdkBackend {
                         "instance {id} has no URL; the API did not derive one"
                     )));
                 }
+                // The gateway URL, not the bare instance URL: a template whose
+                // service owns the default port (warren-t3) serves that service
+                // at inst.url and the gateway on the explicit -3737 host.
+                let url = warren_sdk::Client::gateway_url(&inst);
                 self.urls
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(id.to_string(), inst.url.clone());
-                inst.url
+                    .insert(id.to_string(), url.clone());
+                url
             }
         };
         Ok(self.client.agent(url))

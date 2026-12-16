@@ -319,6 +319,9 @@ class SandboxApiTests(unittest.TestCase):
         self.assertIsInstance(agent, Agent)
         self.assertEqual(agent.base_url, "http://ab12cd34ef.warren.localhost:7337")
         self.assertEqual(agent.api_key, KEY)
+        # A service default port (warren-t3): the agent uses the gateway host.
+        agent = self.w.agent({"id": "ab12cd34ef", "url": "http://ab12cd34ef.warren.localhost:7337", "default_port": 3773})
+        self.assertEqual(agent.base_url, "http://ab12cd34ef-3737.warren.localhost:7337")
 
         self.recorder.answers = [json_response({"id": "ab12cd34ef", "url": "http://ab12cd34ef.warren.localhost:7337"})]
         self.assertEqual(self.w.agent("ab12cd34ef").base_url, "http://ab12cd34ef.warren.localhost:7337")

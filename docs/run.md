@@ -1,7 +1,8 @@
 # `warren run`, `warren shell` and `warren sync`
 
 Three CLI commands turn an instance into the place where an agent's commands
-run, with your project synced in and the results synced back.
+run, with your project synced in and the results synced back. To run a whole
+T3 Code server inside an instance instead of one command, see [t3code.md](t3code.md) (`warren t3 up`).
 
 ## `warren run -- <command>`
 

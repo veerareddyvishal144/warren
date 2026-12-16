@@ -80,7 +80,7 @@ pub fn gitignore_covers_warren(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
+pub(super) fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
@@ -134,7 +134,11 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> Result<i32, Failure> {
 
 /// The binding for `cwd`: the existing one when it still names an instance
 /// (unless `--new`), else a fresh instance, created and bound.
-async fn bind(api: &Api, cwd: &Path, args: &RunArgs) -> Result<(Binding, Value), Failure> {
+pub(super) async fn bind(
+    api: &Api,
+    cwd: &Path,
+    args: &RunArgs,
+) -> Result<(Binding, Value), Failure> {
     if !args.new
         && let Some(existing) = Binding::load(cwd)?
     {
@@ -191,7 +195,7 @@ async fn bind(api: &Api, cwd: &Path, args: &RunArgs) -> Result<(Binding, Value),
 }
 
 /// Poll until the instance runs, starting it when it is asleep or stopped.
-async fn ensure_running(api: &Api, id: &str, mut inst: Value) -> Result<Value, Failure> {
+pub(super) async fn ensure_running(api: &Api, id: &str, mut inst: Value) -> Result<Value, Failure> {
     let started = Instant::now();
     let mut asked_to_start = false;
     loop {

@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use warren_core::json::List;
 use warren_core::{
     ApiKey, Backup, CreateInstanceRequest, Cron, DEFAULT_EXEC_TIMEOUT_SEC, ExecRequest, ExecResult,
-    ForkRequest, InputAction, InputRequest, Instance, InstanceStatus, MetricPoint,
+    ForkRequest, GATEWAY_PORT, InputAction, InputRequest, Instance, InstanceStatus, MetricPoint,
     PatchInstanceRequest, RegisterTemplateRequest, Screenshot, ShapeRequest, Template,
     screen::png_dimensions,
 };
@@ -93,9 +93,22 @@ impl Client {
         AgentClient::with_http(instance_url, self.key.clone(), self.http.clone())
     }
 
-    /// An Agent API client for `inst` (using its `url`).
+    /// An Agent API client for `inst`, at its gateway URL.
+    ///
+    /// The gateway always listens on [`GATEWAY_PORT`], but `inst.url` is the
+    /// bare instance URL, which lands on the template's `default_port`: for a
+    /// template whose service has its own port (for example `warren-t3`, 3773)
+    /// the bare URL is the service, not the gateway. When the default port is
+    /// not the gateway port the URL is rewritten to the explicit gateway host
+    /// (`<id>-3737.<base>`), which the edge routes the same way.
     pub fn agent_for(&self, inst: &Instance) -> AgentClient {
-        self.agent(inst.url.clone())
+        self.agent(Self::gateway_url(inst))
+    }
+
+    /// The URL of `inst`'s gateway (see [`Client::agent_for`]), for clients
+    /// that cache or pass instance URLs around themselves.
+    pub fn gateway_url(inst: &Instance) -> String {
+        gateway_url(&inst.url, &inst.id, inst.default_port)
     }
 
     fn http(&self) -> Http<'_> {
@@ -539,6 +552,40 @@ pub(crate) fn normalize_api_url(url: &str) -> String {
     }
 }
 
+/// `url` rewritten to the gateway host when `default_port` is not the gateway
+/// port: the first host label `<id>` becomes `<id>-3737`. URLs whose host is
+/// not the instance id (a direct `http://<ip>:3737` gateway address, a custom
+/// domain) are returned unchanged, as is an already-explicit gateway host.
+/// Pure string surgery: instance URLs are `scheme://<id>[.<base>][:port][...]`.
+pub(crate) fn gateway_url(url: &str, id: &str, default_port: u16) -> String {
+    if url.is_empty() || id.is_empty() || default_port == GATEWAY_PORT {
+        return url.to_string();
+    }
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let rest = &url[authority_start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    // Drop any userinfo; instance URLs have none, but stay conservative.
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host_end = host_port.find(':').unwrap_or(host_port.len());
+    let host = &host_port[..host_end];
+    let gateway_label = format!("{id}-{GATEWAY_PORT}");
+    let first = host.split('.').next().unwrap_or(host);
+    if first == id {
+        let mut out = String::with_capacity(url.len() + 6);
+        out.push_str(&url[..authority_start]);
+        out.push_str(&gateway_label);
+        out.push_str(&host_port[id.len()..]);
+        out.push_str(&url[authority_start + authority_end..]);
+        out
+    } else {
+        url.to_string()
+    }
+}
+
 fn instance_path(id: &str, suffix: &str) -> String {
     format!("/instances/{}{suffix}", encode(id))
 }
@@ -582,6 +629,48 @@ mod tests {
         assert_eq!(c.key, "sk_live_x");
         let c = Client::from_vars(Some("  ".into()), None);
         assert_eq!(c.api_url, DEFAULT_API_URL);
+    }
+
+    #[test]
+    fn gateway_urls_rewrite_only_service_default_ports() {
+        // The usual case: the bare URL already lands on the gateway.
+        assert_eq!(
+            gateway_url(
+                "http://ab12cd34ef.warren.localhost:7337",
+                "ab12cd34ef",
+                3737
+            ),
+            "http://ab12cd34ef.warren.localhost:7337"
+        );
+        // A service default port (warren-t3): the gateway is the explicit host.
+        assert_eq!(
+            gateway_url(
+                "http://ab12cd34ef.warren.localhost:7337",
+                "ab12cd34ef",
+                3773
+            ),
+            "http://ab12cd34ef-3737.warren.localhost:7337"
+        );
+        // No default port: the bare URL serves nothing, the gateway host works.
+        assert_eq!(
+            gateway_url("https://ab12cd34ef.example.com/", "ab12cd34ef", 0),
+            "https://ab12cd34ef-3737.example.com/"
+        );
+        // Already explicit, direct gateway addresses and foreign hosts stay.
+        assert_eq!(
+            gateway_url(
+                "http://ab12cd34ef-3737.warren.localhost:7337",
+                "ab12cd34ef",
+                3773
+            ),
+            "http://ab12cd34ef-3737.warren.localhost:7337"
+        );
+        assert_eq!(
+            gateway_url("http://10.0.0.5:3737", "ab12cd34ef", 3773),
+            "http://10.0.0.5:3737"
+        );
+        assert_eq!(gateway_url("", "ab12cd34ef", 3773), "");
+        assert_eq!(gateway_url("not a url", "ab12cd34ef", 3773), "not a url");
     }
 
     #[test]

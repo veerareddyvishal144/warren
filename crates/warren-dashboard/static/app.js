@@ -185,7 +185,22 @@
   }
 
   function instanceUrl(inst, path) {
-    return String(inst.url).replace(/\/+$/, '') + path;
+    // Gateway calls (files, exec, chat) go to the gateway host: when the
+    // template's default port is a service port (warren-t3 on 3773), the bare
+    // instance URL is that service and the gateway is <id>-3737.<base>.
+    let base = String(inst.url);
+    if (inst.id && inst.default_port && Number(inst.default_port) !== 3737) {
+      try {
+        const u = new URL(base);
+        const labels = u.hostname.split('.');
+        if (labels[0] === inst.id) {
+          labels[0] = `${inst.id}-3737`;
+          u.hostname = labels.join('.');
+          base = u.toString().replace(/\/+$/, '');
+        }
+      } catch (e) { /* keep the bare URL */ }
+    }
+    return base.replace(/\/+$/, '') + path;
   }
 
   /** Fetch from an instance URL through the edge with the workspace key. */

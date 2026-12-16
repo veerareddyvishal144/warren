@@ -572,6 +572,9 @@ pub struct RunInfo {
 // Well-known ports, headers and environment names shared by daemon, edge and gateway.
 pub const GATEWAY_PORT: u16 = 3737;
 pub const TERMINAL_PORT: u16 = 7681;
+/// Port the T3 Code server listens on in `warren-t3` instances (the template's
+/// `default_port`; the gateway stays on [`GATEWAY_PORT`]).
+pub const T3_PORT: u16 = 3773;
 pub const HEADER_API_KEY: &str = "x-warren-key";
 pub const HEADER_INSTANCE_TOKEN: &str = "x-warren-instance-token";
 pub const QUERY_TOKEN: &str = "warren_token";

@@ -433,6 +433,9 @@ test("instanceUrl derives from the API host and agent() reuses the key", () => {
   assert.equal(agent.instanceUrl, INSTANCE_URL);
   assert.equal(agent.apiKey, KEY);
   assert.equal(w.agent("http://other:3737").instanceUrl, "http://other:3737");
+  // A service default port (warren-t3): the agent uses the gateway host.
+  const t3Agent = w.agent({ id: "ab12cd34ef", url: INSTANCE_URL, default_port: 3773 } as Parameters<Warren["agent"]>[0]);
+  assert.equal(t3Agent.instanceUrl, "http://ab12cd34ef-3737.warren.localhost:7337");
 });
 
 // ---------------------------------------------------------------------------

@@ -1255,7 +1255,21 @@ export class Warren {
    * client's key and options.
    */
   agent(instance: Instance | string, options: ClientOptions = {}): Agent {
-    const url = typeof instance === "string" ? instance : instance.url;
+    let url = typeof instance === "string" ? instance : instance.url;
+    // The gateway always listens on 3737; when the template's default port is
+    // a service port (warren-t3 on 3773) the bare URL is that service, so the
+    // agent talks to the explicit <id>-3737 host instead.
+    if (typeof instance !== "string" && url && instance.id && instance.default_port && instance.default_port !== 3737) {
+      try {
+        const u = new URL(url);
+        const labels = u.hostname.split(".");
+        if (labels[0] === instance.id) {
+          labels[0] = `${instance.id}-3737`;
+          u.hostname = labels.join(".");
+          url = u.toString().replace(/\/+$/, "");
+        }
+      } catch { /* keep the URL as given */ }
+    }
     if (!url) throw new WarrenError("invalid_request", "instance has no url");
     const { timeoutMs: _ignored, ...inherited } = this.options;
     return new Agent(url, this.apiKey, { ...inherited, ...options });
