@@ -42,7 +42,7 @@ Warren is a Cargo workspace. Every crate depends on `warren-core` and nothing el
 ## The awake quota
 
 - `Config.max_awake_instances: Option<u32>` comes from `--max-awake-instances` (`WARREN_MAX_AWAKE_INSTANCES`). `None` means no limit and the API reports `awake_limit: null`.
-- Awake states are `provisioning`, `running`, `starting`, `restarting`, `updating`, `stopping` and `waking`. `sleeping`, `stopped`, `failed`, `deleting` and `deleted` never count.
+- Awake states are `provisioning`, `running`, `starting`, `restarting`, `updating`, `stopping` and `waking`. `sleeping`, `stopped`, `restoring`, `failed`, `deleting` and `deleted` never count.
 - The lifecycle checks the quota on create, start, wake (edge request, exec, cron firing) and fork. A refused request answers `409 instance_limit_reached` with `details: { "limit", "awake" }` (`Error::instance_limit`).
 - The quota is per workspace and the same for every workspace on the daemon. Per-workspace CPU, RAM or disk totals are not enforced; the host's capacity and the per-container limits from each instance's shape are the only other bounds.
 - `GET /v1/workspace` adds `awake_limit` and `awake_count` to the workspace object, both computed at request time.

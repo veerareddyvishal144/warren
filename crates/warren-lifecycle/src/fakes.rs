@@ -465,6 +465,12 @@ pub struct FakeRuntime {
     pub fail_destroy: AtomicBool,
     pub fail_recreate: AtomicBool,
     pub fail_restore: AtomicBool,
+    /// The broker cannot tell this runtime's instances apart (published ports).
+    pub broker_blind: AtomicBool,
+    /// Delay inside `exec`, in milliseconds.
+    pub exec_delay_ms: AtomicU64,
+    /// Delay inside `destroy`, in milliseconds.
+    pub destroy_delay_ms: AtomicU64,
     /// `resize` answers `requires_restart` while the instance runs.
     pub resize_requires_restart: AtomicBool,
     pub resize_calls: AtomicUsize,
@@ -554,6 +560,9 @@ impl Runtime for FakeRuntime {
     async fn broker_host(&self, _inst: &Instance) -> Result<Option<String>> {
         Ok(self.broker_host.lock().clone())
     }
+    fn broker_identifies_instances(&self) -> bool {
+        !self.broker_blind.load(Ordering::SeqCst)
+    }
     async fn create(&self, inst: &mut Instance, tpl: &Template) -> Result<()> {
         self.record("create", &inst.id);
         Self::failing(&self.fail_create, "create")?;
@@ -608,6 +617,10 @@ impl Runtime for FakeRuntime {
             },
             &inst.id,
         );
+        let delay = self.destroy_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         Self::failing(&self.fail_destroy, "destroy")?;
         self.set_running(&inst.id, false);
         Ok(())
@@ -616,6 +629,13 @@ impl Runtime for FakeRuntime {
         self.record("exec", &inst.id);
         if !self.is_running(&inst.id) {
             return Err(Error::conflict("runtime not running"));
+        }
+        let delay = self.exec_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        if !self.is_running(&inst.id) {
+            return Err(Error::conflict("runtime stopped during the command"));
         }
         Ok(ExecResult {
             exit_code: 0,

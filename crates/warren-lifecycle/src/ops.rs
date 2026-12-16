@@ -64,6 +64,7 @@ fn transitional(status: InstanceStatus) -> bool {
             | InstanceStatus::Waking
             | InstanceStatus::Restarting
             | InstanceStatus::Updating
+            | InstanceStatus::Restoring
     )
 }
 
@@ -218,9 +219,17 @@ impl Manager {
         self.boot_admitted(inst, InstanceStatus::Waking).await
     }
 
-    /// Destroy the runtime object and its disk, then remove every record.
+    /// Mark `deleting`, destroy the runtime object and its disk, then remove
+    /// every record. Used by the reconciler for rows it finds mid-delete.
     pub(crate) async fn delete_locked(&self, inst: &mut Instance) -> Result<()> {
         self.transition(inst, InstanceStatus::Deleting, "").await?;
+        self.finish_delete(inst).await
+    }
+
+    /// The work behind a `deleting` row: destroy the runtime object and its
+    /// disk, then remove every record. A destroy failure leaves the row
+    /// `Failed` with the reason, so the delete can be asked for again.
+    pub(crate) async fn finish_delete(&self, inst: &mut Instance) -> Result<()> {
         match self.runtime_for(inst) {
             Ok(rt) => match rt.destroy(inst, true).await {
                 Ok(()) => {}
@@ -338,16 +347,24 @@ impl Manager {
 
     /// The running instance behind an exec, screenshot or input: a sleeping
     /// or transitioning one is woken (and waited for), a stopped or failed
-    /// one is a conflict.
-    async fn awake_for_io(&self, workspace_id: &str, id: &str) -> Result<Instance> {
+    /// one is a conflict. The returned guard keeps the idle sweep off the
+    /// instance until the caller drops it, so a long command is never cut
+    /// short by its own instance going to sleep.
+    async fn awake_for_io(
+        &self,
+        workspace_id: &str,
+        id: &str,
+    ) -> Result<(Instance, crate::manager::BusyGuard)> {
+        let busy = self.mark_busy(id)?;
         let inst = self.load(workspace_id, id).await?;
-        if inst.status == InstanceStatus::Running {
-            return Ok(inst);
-        }
-        if inst.status == InstanceStatus::Sleeping || transitional(inst.status) {
-            return self.ensure_awake(id).await;
-        }
-        Err(conflict_for(&inst))
+        let inst = if inst.status == InstanceStatus::Running {
+            inst
+        } else if inst.status == InstanceStatus::Sleeping || transitional(inst.status) {
+            self.ensure_awake(id).await?
+        } else {
+            return Err(conflict_for(&inst));
+        };
+        Ok((inst, busy))
     }
 
     fn fill_exec_defaults(req: &ExecRequest) -> ExecRequest {
@@ -360,7 +377,7 @@ impl Manager {
 
     /// Where a backup's archive lives: the stored path, or the conventional
     /// one for rows written without it.
-    fn backup_path(&self, b: &Backup) -> PathBuf {
+    pub(crate) fn backup_path(&self, b: &Backup) -> PathBuf {
         if b.path.is_empty() {
             self.deps
                 .config
@@ -706,16 +723,124 @@ impl Manager {
         if was_running {
             self.stop_locked(&mut inst, "restore").await?;
         }
+        // `Restoring` is written before the disk is touched: a daemon that
+        // dies now leaves a row the reconciler marks `Failed` instead of a
+        // `stopped` instance with half a disk. It holds no awake slot.
+        let after = match inst.status {
+            InstanceStatus::Sleeping => InstanceStatus::Sleeping,
+            _ => InstanceStatus::Stopped,
+        };
+        let reason = format!("restoring backup {}", backup.id);
+        self.transition(&mut inst, InstanceStatus::Restoring, &reason)
+            .await?;
         if let Err(e) = rt.restore_storage(&inst, &path).await {
             self.fail(&mut inst, &e, "restore").await;
             return Err(e);
         }
+        let reason = format!("restored backup {}", backup.id);
+        self.transition(&mut inst, after, &reason).await?;
         tracing::info!(instance = %inst.id, backup = %backup.id, "restored");
         if was_running {
-            self.boot(&mut inst, InstanceStatus::Starting).await?;
+            // The slot was given up with the stop; take it back through the quota.
+            self.boot_admitted(&mut inst, InstanceStatus::Starting)
+                .await?;
         }
         self.overlay(&mut inst);
         Ok(inst)
+    }
+
+    /// The backup under the instance lock, on a detached task so a client
+    /// that disconnects cannot cancel it halfway through the archive.
+    async fn backup_locked(&self, workspace_id: &str, id: &str, note: &str) -> Result<Backup> {
+        let inst = self.load(workspace_id, id).await?;
+        if !settled(inst.status) {
+            return Err(conflict_for(&inst));
+        }
+        if inst.runtime_ref.is_empty() && inst.storage_path.is_empty() {
+            return Err(Error::conflict("instance has no disk to back up yet"));
+        }
+        let rt = self.runtime_for(&inst)?;
+
+        let mut existing = self.deps.store.list_backups(&inst.id).await?;
+        existing.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let excess = (existing.len() + 1).saturating_sub(MAX_BACKUPS_PER_INSTANCE);
+        let (pruned, kept) = existing.split_at(excess.min(existing.len()));
+        let pruned_bytes = pruned.iter().map(bytes_of).fold(0u64, u64::saturating_add);
+        let ws_bytes = self
+            .workspace_backup_bytes(workspace_id)
+            .await?
+            .saturating_sub(pruned_bytes);
+        if ws_bytes >= MAX_BACKUP_BYTES_PER_WORKSPACE {
+            return Err(Error::conflict(BACKUP_QUOTA_MESSAGE));
+        }
+
+        let backup_id = ids::new_id();
+        let dir = self.deps.config.backups_dir().join(&inst.id);
+        tokio::fs::create_dir_all(&dir).await?;
+        let path = dir.join(format!("{backup_id}.tar.gz"));
+        // Written under a `.partial` name and renamed once complete: a
+        // daemon that dies mid-backup leaves a file the orphan sweep
+        // removes, never a row without an archive.
+        let partial = dir.join(format!("{backup_id}.tar.gz.partial"));
+        let size = match rt.backup_storage(&inst, &partial).await {
+            Ok(size) => size,
+            Err(e) => {
+                let _ = remove_backup_path(&partial).await;
+                return Err(e);
+            }
+        };
+        if let Err(e) = tokio::fs::rename(&partial, &path).await {
+            let _ = remove_backup_path(&partial).await;
+            return Err(Error::internal(format!(
+                "could not finish the backup file {}: {e}",
+                path.display()
+            )));
+        }
+        if ws_bytes.saturating_add(size.max(0) as u64) > MAX_BACKUP_BYTES_PER_WORKSPACE {
+            if let Err(e) = remove_backup_path(&path).await {
+                tracing::warn!(instance = %inst.id, path = %path.display(), error = %e, "could not remove an over-quota backup");
+            }
+            return Err(Error::conflict(BACKUP_QUOTA_MESSAGE));
+        }
+        let backup = Backup {
+            id: backup_id,
+            instance_id: inst.id.clone(),
+            workspace_id: inst.workspace_id.clone(),
+            path: path.to_string_lossy().into_owned(),
+            size_bytes: size,
+            created_at: self.now(),
+            note: note.to_string(),
+        };
+        if pruned.is_empty() {
+            self.deps.store.create_backup(&backup).await?;
+        } else {
+            // The store deletes backup rows per instance only, so the kept rows
+            // are written back after the whole set is cleared.
+            self.deps
+                .store
+                .delete_backups_for_instance(&inst.id)
+                .await?;
+            for b in kept.iter().chain(std::iter::once(&backup)) {
+                self.deps.store.create_backup(b).await?;
+            }
+            for b in pruned {
+                let old = self.backup_path(b);
+                match remove_backup_path(&old).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::warn!(instance = %inst.id, backup = %b.id, error = %e, "could not remove an old backup file")
+                    }
+                }
+                tracing::info!(instance = %inst.id, backup = %b.id, "dropped the oldest backup");
+            }
+        }
+        tracing::info!(instance = %inst.id, backup = %backup.id, bytes = size, "backup taken");
+        Ok(backup)
     }
 
     /// The wake step of `ensure_awake`: under the lock, wake the instance if it
@@ -777,6 +902,7 @@ impl Lifecycle for Manager {
             )));
         }
         let rt = self.runtime_for_kind(kind)?;
+        self.check_broker_identity(rt.as_ref(), kind, network, secret_specs.len())?;
         let shape = shapes::normalize(req.shape.as_ref(), Some(&tpl), kind)?;
 
         let now = self.now();
@@ -919,6 +1045,12 @@ impl Lifecycle for Manager {
             let network = req.network.unwrap_or(inst.network);
             let secret_count = new_secrets.as_ref().map_or(existing.len(), Vec::len);
             me.check_broker_policy(network, secret_count)?;
+            me.check_broker_identity(
+                me.runtime_for(&inst)?.as_ref(),
+                inst.kind,
+                network,
+                secret_count,
+            )?;
             let network_change = req.network.filter(|n| *n != inst.network);
             if network_change.is_some() && !settled(inst.status) {
                 return Err(conflict_for(&inst));
@@ -981,13 +1113,25 @@ impl Lifecycle for Manager {
     }
 
     async fn delete(&self, workspace_id: &str, id: &str) -> Result<()> {
-        let (ws, id) = (workspace_id.to_string(), id.to_string());
-        let key = id.clone();
-        self.detached(&key, move |me, _g| async move {
-            let mut inst = me.load(&ws, &id).await?;
-            me.delete_locked(&mut inst).await
-        })
-        .await
+        let me = self.arc()?;
+        let guard = self.lock(id).await;
+        let mut inst = self.load(workspace_id, id).await?;
+        // The `deleting` status and the work after it both run on one
+        // detached task: a client that gives up between the two cannot
+        // strand a row, and the caller returns as soon as the status is
+        // written. A destroy failure shows up as `failed` on the instance.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let marked = me.transition(&mut inst, InstanceStatus::Deleting, "").await;
+            let ok = marked.is_ok();
+            let _ = tx.send(marked);
+            if ok && let Err(e) = me.finish_delete(&mut inst).await {
+                tracing::error!(instance = %inst.id, error = %e, "delete failed; the instance is marked failed");
+            }
+        });
+        rx.await
+            .map_err(|_| Error::internal("lifecycle task aborted before the delete was recorded"))?
     }
 
     async fn resize(&self, workspace_id: &str, id: &str, req: &ShapeRequest) -> Result<Instance> {
@@ -1036,7 +1180,7 @@ impl Lifecycle for Manager {
         if req.command.trim().is_empty() {
             return Err(Error::invalid("command is required"));
         }
-        let inst = self.awake_for_io(workspace_id, id).await?;
+        let (inst, _busy) = self.awake_for_io(workspace_id, id).await?;
         let rt = self.runtime_for(&inst)?;
         self.record_activity(id);
         let out = rt.exec(&inst, &Self::fill_exec_defaults(req)).await;
@@ -1045,7 +1189,7 @@ impl Lifecycle for Manager {
     }
 
     async fn screenshot(&self, workspace_id: &str, id: &str) -> Result<Screenshot> {
-        let inst = self.awake_for_io(workspace_id, id).await?;
+        let (inst, _busy) = self.awake_for_io(workspace_id, id).await?;
         let rt = self.runtime_for(&inst)?;
         self.record_activity(id);
         rt.screenshot(&inst).await
@@ -1055,7 +1199,7 @@ impl Lifecycle for Manager {
         if actions.is_empty() {
             return Err(Error::invalid("actions must contain at least one action"));
         }
-        let inst = self.awake_for_io(workspace_id, id).await?;
+        let (inst, _busy) = self.awake_for_io(workspace_id, id).await?;
         let rt = self.runtime_for(&inst)?;
         self.record_activity(id);
         let out = rt.input(&inst, actions).await;
@@ -1085,79 +1229,12 @@ impl Lifecycle for Manager {
     /// backups would exceed [`MAX_BACKUP_BYTES_PER_WORKSPACE`].
     async fn backup(&self, workspace_id: &str, id: &str, note: &str) -> Result<Backup> {
         validate_note(note)?;
-        let _g = self.lock(id).await;
-        let inst = self.load(workspace_id, id).await?;
-        if !settled(inst.status) {
-            return Err(conflict_for(&inst));
-        }
-        if inst.runtime_ref.is_empty() && inst.storage_path.is_empty() {
-            return Err(Error::conflict("instance has no disk to back up yet"));
-        }
-        let rt = self.runtime_for(&inst)?;
-
-        let mut existing = self.deps.store.list_backups(&inst.id).await?;
-        existing.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let excess = (existing.len() + 1).saturating_sub(MAX_BACKUPS_PER_INSTANCE);
-        let (pruned, kept) = existing.split_at(excess.min(existing.len()));
-        let pruned_bytes = pruned.iter().map(bytes_of).fold(0u64, u64::saturating_add);
-        let ws_bytes = self
-            .workspace_backup_bytes(workspace_id)
-            .await?
-            .saturating_sub(pruned_bytes);
-        if ws_bytes >= MAX_BACKUP_BYTES_PER_WORKSPACE {
-            return Err(Error::conflict(BACKUP_QUOTA_MESSAGE));
-        }
-
-        let backup_id = ids::new_id();
-        let dir = self.deps.config.backups_dir().join(&inst.id);
-        tokio::fs::create_dir_all(&dir).await?;
-        let path = dir.join(format!("{backup_id}.tar.gz"));
-        let size = rt.backup_storage(&inst, &path).await?;
-        if ws_bytes.saturating_add(size.max(0) as u64) > MAX_BACKUP_BYTES_PER_WORKSPACE {
-            if let Err(e) = remove_backup_path(&path).await {
-                tracing::warn!(instance = %inst.id, path = %path.display(), error = %e, "could not remove an over-quota backup");
-            }
-            return Err(Error::conflict(BACKUP_QUOTA_MESSAGE));
-        }
-        let backup = Backup {
-            id: backup_id,
-            instance_id: inst.id.clone(),
-            workspace_id: inst.workspace_id.clone(),
-            path: path.to_string_lossy().into_owned(),
-            size_bytes: size,
-            created_at: self.now(),
-            note: note.to_string(),
-        };
-        if pruned.is_empty() {
-            self.deps.store.create_backup(&backup).await?;
-        } else {
-            // The store deletes backup rows per instance only, so the kept rows
-            // are written back after the whole set is cleared.
-            self.deps
-                .store
-                .delete_backups_for_instance(&inst.id)
-                .await?;
-            for b in kept.iter().chain(std::iter::once(&backup)) {
-                self.deps.store.create_backup(b).await?;
-            }
-            for b in pruned {
-                let old = self.backup_path(b);
-                match remove_backup_path(&old).await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        tracing::warn!(instance = %inst.id, backup = %b.id, error = %e, "could not remove an old backup file")
-                    }
-                }
-                tracing::info!(instance = %inst.id, backup = %b.id, "dropped the oldest backup");
-            }
-        }
-        tracing::info!(instance = %inst.id, backup = %backup.id, bytes = size, "backup taken");
-        Ok(backup)
+        let (ws, id, note) = (workspace_id.to_string(), id.to_string(), note.to_string());
+        let key = id.clone();
+        self.detached(&key, move |me, _g| async move {
+            me.backup_locked(&ws, &id, &note).await
+        })
+        .await
     }
 
     async fn list_backups(&self, workspace_id: &str, id: &str) -> Result<Vec<Backup>> {

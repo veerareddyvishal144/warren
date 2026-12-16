@@ -21,7 +21,7 @@ The hard limits of this build, by instance type, with the reason for each one. S
 | Guest user | `lume` with Lume's default password | `build-base.sh` installs your SSH key and disables password authentication over SSH; the password still exists for the console. The guest is reachable only from the Mac and from the daemon. |
 | Backups | APFS clones | Instant and nearly free until the disk diverges; the reported size is small and real usage grows with writes. Restore and backup need the VM stopped or sleeping (the lifecycle does this). |
 | Host names | `*.localhost` does not resolve for `curl` on macOS | Use a wildcard domain that points at the host (`127.0.0.1.sslip.io`, `lvh.me`) or `/etc/hosts` entries; browsers resolve `*.localhost` fine. |
-| Linux instances on a Mac host | Not in this build | `--runtime none` runs only `mac` instances; a Mac with Docker Desktop can also serve `default` instances, under `runc` (gVisor needs a Linux kernel, so Docker Desktop's VM provides the only boundary). Linux guests through Lume are Phase 2. |
+| Linux instances on a Mac host | Not in this build | `--runtime none` runs only `mac` instances; a Mac with Docker Desktop can also serve `default` instances, under `runc` (gVisor needs a Linux kernel, so Docker Desktop's VM provides the only boundary). Those instances are reached through published loopback ports, so the broker cannot tell them apart: `network: allowlist` and secrets are refused for type `default` on a Mac (`allow-all` and `deny-all` work). Linux guests through Lume are Phase 2. |
 
 ## Licence posture (not legal advice)
 

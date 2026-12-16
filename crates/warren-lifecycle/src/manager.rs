@@ -42,6 +42,9 @@ pub struct Manager {
     ws_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Instance id -> last activity (unix seconds), flushed to the store periodically.
     activity: Mutex<HashMap<String, i64>>,
+    /// Instance id -> execs, screenshots and inputs in flight. The idle sweep
+    /// leaves these instances alone, however long the command runs.
+    busy: Mutex<HashMap<String, u32>>,
     /// How long `ensure_awake` waits for a transitional instance, in milliseconds.
     wake_deadline_ms: AtomicU64,
     /// Lets `&self` methods hand an `Arc<Manager>` to spawned tasks.
@@ -68,6 +71,7 @@ impl Manager {
             locks: Mutex::new(HashMap::new()),
             ws_locks: Mutex::new(HashMap::new()),
             activity: Mutex::new(HashMap::new()),
+            busy: Mutex::new(HashMap::new()),
             wake_deadline_ms: AtomicU64::new(crate::ops::WAKE_DEADLINE.as_millis() as u64),
             me: me.clone(),
         }))
@@ -167,6 +171,25 @@ impl Manager {
     pub(crate) fn forget(&self, id: &str) {
         self.locks.lock().remove(id);
         self.activity.lock().remove(id);
+        self.busy.lock().remove(id);
+    }
+
+    /// Count an exec, screenshot or input as in flight on `id` until the
+    /// guard drops; the activity clock is touched at both ends so the idle
+    /// timeout starts over when the command finishes.
+    pub(crate) fn mark_busy(&self, id: &str) -> Result<BusyGuard> {
+        let mgr = self.arc()?;
+        *self.busy.lock().entry(id.to_string()).or_insert(0) += 1;
+        self.touch_activity(id, self.now());
+        Ok(BusyGuard {
+            mgr,
+            id: id.to_string(),
+        })
+    }
+
+    /// Whether an exec, screenshot or input is running on `id` right now.
+    pub(crate) fn is_busy(&self, id: &str) -> bool {
+        self.busy.lock().get(id).is_some_and(|n| *n > 0)
     }
 
     /// Note activity at `at` unless a later one is already recorded.
@@ -300,6 +323,29 @@ impl Manager {
         tpl.default_port = inst.default_port;
         tpl.agent = inst.agent_api;
         Ok(tpl)
+    }
+}
+
+/// Marks an instance busy with an exec, screenshot or input for as long as it
+/// lives (see [`Manager::mark_busy`]). Held across the runtime call only,
+/// never across an instance lock, so it cannot delay a transition.
+pub(crate) struct BusyGuard {
+    mgr: Arc<Manager>,
+    id: String,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        {
+            let mut m = self.mgr.busy.lock();
+            if let Some(n) = m.get_mut(&self.id) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    m.remove(&self.id);
+                }
+            }
+        }
+        self.mgr.touch_activity(&self.id, self.mgr.now());
     }
 }
 

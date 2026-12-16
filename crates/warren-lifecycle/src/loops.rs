@@ -149,7 +149,76 @@ impl Manager {
                 tracing::error!(instance = %inst.id, status = %inst.status, error = %e, "reconcile failed");
             }
         }
+        self.sweep_backup_orphans().await;
         Ok(())
+    }
+
+    /// Remove backup files no row refers to: archives and `.partial` files
+    /// left by a daemon that died mid-backup, and the directories of
+    /// instances that no longer exist. An instance whose lock is held (a
+    /// backup in progress) is skipped until the next pass.
+    pub async fn sweep_backup_orphans(&self) {
+        let root = self.deps.config.backups_dir();
+        let mut dirs = match tokio::fs::read_dir(&root).await {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!(dir = %root.display(), error = %e, "cannot list the backup directory");
+                return;
+            }
+        };
+        while let Ok(Some(entry)) = dirs.next_entry().await {
+            if !entry.file_type().await.is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let dir = entry.path();
+            let Some(_g) = self.try_lock(&id) else {
+                continue;
+            };
+            let exists = match self.deps.store.get_instance(&id).await {
+                Ok(_) => true,
+                Err(e) if e.is_not_found() => false,
+                Err(_) => continue,
+            };
+            if !exists {
+                match tokio::fs::remove_dir_all(&dir).await {
+                    Ok(()) => {
+                        tracing::info!(instance = %id, dir = %dir.display(), "removed the backups of an instance that no longer exists")
+                    }
+                    Err(e) => {
+                        tracing::warn!(instance = %id, dir = %dir.display(), error = %e, "could not remove orphaned backups")
+                    }
+                }
+                continue;
+            }
+            let keep: std::collections::HashSet<std::path::PathBuf> =
+                match self.deps.store.list_backups(&id).await {
+                    Ok(rows) => rows.iter().map(|b| self.backup_path(b)).collect(),
+                    Err(_) => continue,
+                };
+            let Ok(mut files) = tokio::fs::read_dir(&dir).await else {
+                continue;
+            };
+            while let Ok(Some(f)) = files.next_entry().await {
+                let path = f.path();
+                if keep.contains(&path) {
+                    continue;
+                }
+                let removed = match f.file_type().await {
+                    Ok(t) if t.is_dir() => tokio::fs::remove_dir_all(&path).await,
+                    _ => tokio::fs::remove_file(&path).await,
+                };
+                match removed {
+                    Ok(()) => {
+                        tracing::info!(instance = %id, path = %path.display(), "removed a backup file no record refers to")
+                    }
+                    Err(e) => {
+                        tracing::warn!(instance = %id, path = %path.display(), error = %e, "could not remove an orphaned backup file")
+                    }
+                }
+            }
+        }
     }
 
     /// `Some(running)` from the runtime, `None` when it does not know; the
@@ -236,7 +305,8 @@ impl Manager {
             | InstanceStatus::Starting
             | InstanceStatus::Waking
             | InstanceStatus::Restarting
-            | InstanceStatus::Updating => {
+            | InstanceStatus::Updating
+            | InstanceStatus::Restoring => {
                 if runtime_running {
                     stop_leftover("interrupted transition").await;
                 }
@@ -296,6 +366,7 @@ impl Manager {
                 tracing::error!(instance = %inst.id, status = %fresh.status, error = %e, "repair failed");
             }
         }
+        self.sweep_backup_orphans().await;
     }
 
     async fn repair_one(&self, inst: &mut Instance, now: i64) -> Result<()> {
@@ -351,6 +422,7 @@ impl Manager {
             | InstanceStatus::Waking
             | InstanceStatus::Restarting
             | InstanceStatus::Updating
+            | InstanceStatus::Restoring
             | InstanceStatus::Stopping => {
                 if !stuck {
                     return Ok(());
@@ -408,7 +480,11 @@ impl Manager {
             if idle_for <= i64::from(inst.idle_timeout_seconds) {
                 continue;
             }
-            // Busy instances are skipped and seen again on the next sweep.
+            // Instances with a command in flight, or whose lock someone
+            // holds, are skipped and seen again on the next sweep.
+            if self.is_busy(&inst.id) {
+                continue;
+            }
             let Some(_g) = self.try_lock(&inst.id) else {
                 continue;
             };
@@ -416,7 +492,18 @@ impl Manager {
                 Ok(i) => i,
                 Err(_) => continue,
             };
-            if fresh.status != InstanceStatus::Running || !fresh.auto_sleep {
+            if fresh.status != InstanceStatus::Running
+                || !fresh.auto_sleep
+                || self.is_busy(&fresh.id)
+            {
+                continue;
+            }
+            // Activity may have arrived while the list was being walked.
+            let last = fresh
+                .last_activity_at
+                .max(fresh.started_at)
+                .max(self.activity_of(&fresh.id).unwrap_or(0));
+            if now - last <= i64::from(fresh.idle_timeout_seconds) {
                 continue;
             }
             tracing::info!(instance = %inst.id, idle_for, timeout = inst.idle_timeout_seconds, "sleeping idle instance");

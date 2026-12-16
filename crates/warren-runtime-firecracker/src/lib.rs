@@ -368,7 +368,7 @@ impl FirecrackerRuntime {
         match plan {
             GatewayPlan::ImageProvides => {
                 if self.guest_init == GUEST_INIT
-                    && !rootfs::guest_to_host(dir, GUEST_INIT).is_file()
+                    && !rootfs::resolve_in_root(dir, GUEST_INIT).is_ok_and(|p| p.is_file())
                 {
                     tracing::warn!(instance = %inst.id, init = GUEST_INIT, "system image has no gateway at the init path; the VM cannot serve the API");
                 }
@@ -380,12 +380,14 @@ impl FirecrackerRuntime {
             }
         }
         if let (Some(home), Some(mount)) = (preserved_home, Self::home_dir(inst)) {
-            let target = rootfs::guest_to_host(dir, mount);
-            rootfs::remove_tree(&target)?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| Error::internal(format!("mkdir {}: {e}", parent.display())))?;
-            }
+            // The tree came out of an arbitrary image: resolve the mount path
+            // as the guest would, so a symlink in it never leads outside `dir`,
+            // and replace a link at the leaf rather than whatever it points at.
+            let (parent, leaf) = rootfs::resolve_parent_in_root(dir, mount)?;
+            std::fs::create_dir_all(&parent)
+                .map_err(|e| Error::internal(format!("mkdir {}: {e}", parent.display())))?;
+            let target = parent.join(leaf);
+            rootfs::remove_leaf(&target)?;
             std::fs::rename(&home, &target).map_err(|e| {
                 Error::internal(format!(
                     "move {} to {}: {e}",
@@ -613,7 +615,7 @@ impl FirecrackerRuntime {
             let padded = rootfs::pad_with_newlines(&text, *size).ok_or_else(|| {
                 Error::internal(format!("placeholder for {guest_path} too small"))
             })?;
-            rootfs::write_file(&rootfs::guest_to_host(dir, guest_path), &padded, *mode)?;
+            rootfs::write_file(dir, guest_path, &padded, *mode)?;
         }
         Ok(())
     }
@@ -781,13 +783,17 @@ impl FirecrackerRuntime {
         self.terminate(pid, marker).await;
     }
 
-    /// Delete the tap and any per-guest egress rule. Unprivileged daemons never
-    /// created either, so there is nothing to do for them.
+    /// Delete the tap, its anti-spoofing rules, the guest's static neighbour
+    /// entry and any per-guest egress rule. Unprivileged daemons never created
+    /// any of them, so there is nothing to do for them.
     async fn teardown_network(&self, inst: &Instance, ip: Option<Ipv4Addr>) -> Result<()> {
-        host::tap_delete(&net::tap_name(&inst.id)).await?;
+        let tap = net::tap_name(&inst.id);
+        host::tap_delete(&tap).await?;
         if host::is_root()
             && let Some(ip) = ip
         {
+            host::tap_antispoof(&tap, ip, &net::guest_mac(ip), false).await?;
+            host::neigh_unpin(ip).await?;
             host::set_egress(ip, true).await?;
         }
         Ok(())
@@ -806,14 +812,26 @@ impl FirecrackerRuntime {
         net
     }
 
-    /// Bridge, tap (owned by the jail user when jailed) and the egress rule
-    /// for a boot or a restore. Returns the tap name.
+    /// Bridge, tap (owned by the jail user when jailed), the tap's
+    /// anti-spoofing rules and static neighbour entry (every guest, whatever
+    /// its network mode), and the egress rule for a boot or a restore. A
+    /// failure after the tap exists takes the tap and the rules down again.
+    /// Returns the tap name.
     async fn bring_up_network(&self, inst: &Instance, ip: Ipv4Addr) -> Result<String> {
         host::ensure_network(self.cfg.allow_private_egress, self.broker_port()).await?;
         let tap = net::tap_name(&inst.id);
+        let mac = net::guest_mac(ip);
         let owner = self.jail_config().map(|c| (c.uid, c.gid));
         host::tap_create_owned(&tap, owner).await?;
-        if let Err(e) = host::set_egress(ip, inst.network == NetworkMode::AllowAll).await {
+        let guarded = async {
+            host::tap_antispoof(&tap, ip, &mac, true).await?;
+            host::neigh_pin(ip, &mac).await?;
+            host::set_egress(ip, inst.network == NetworkMode::AllowAll).await
+        }
+        .await;
+        if let Err(e) = guarded {
+            let _ = host::tap_antispoof(&tap, ip, &mac, false).await;
+            let _ = host::neigh_unpin(ip).await;
             let _ = host::tap_delete(&tap).await;
             return Err(e);
         }

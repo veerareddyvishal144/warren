@@ -24,7 +24,7 @@ Unset means unlimited: a workspace may keep as many instances awake as the host 
 | `provisioning`, `running`, `starting`, `restarting`, `updating`, `stopping` | yes |
 | `waking` | yes |
 | `sleeping`, `stopped` | no |
-| `failed`, `deleting`, `deleted` | no |
+| `restoring`, `failed`, `deleting`, `deleted` | no |
 
 A sleeping or stopped instance holds only its disk, so it is free as far as the quota is concerned. Auto-sleep (`auto_sleep: true` with an `idle_timeout_seconds`) is therefore how a workspace keeps many instances for few slots: they go to sleep on their own and wake when something reaches them.
 

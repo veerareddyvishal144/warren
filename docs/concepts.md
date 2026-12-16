@@ -6,9 +6,9 @@ Six nouns, one key, and URLs you can compute in your head.
 
 An instance is one persistent computer: a Linux container (type `default`, under gVisor), a Linux microVM (type `vm`, Firecracker) or a macOS virtual machine (type `mac`, Lume on an Apple silicon host; see [macos.md](macos.md)) started from a template image, with a persistent disk mounted at the template's `mount_path` (`/home/agent` for the built-in Linux templates, `/Users/lume` for `warren-macos`). It has a 10-character id such as `ab12cd34ef` that doubles as its DNS label, a shape (`resources`: vCPU, GB of RAM, GB of disk), a `status`, a `network` policy (`allow-all`, `deny-all` or `allowlist` with `allowed_domains`), write-only `secrets` the host-side broker injects on its behalf, an `env` map injected at start, free-form `metadata`, and auto-sleep settings.
 
-Statuses: `provisioning`, `running`, `stopping`, `stopped`, `starting`, `restarting`, `updating`, `sleeping`, `waking`, `failed`, `deleting`, `deleted`. Only the lifecycle component moves an instance between them; the API returns the new transitional status immediately and the instance catches up in the background. Everything in the filesystem outside the mount path is the image and is reset whenever the container is recreated; everything inside survives sleep, stop, restart, resize and template updates and is copied on fork and backup.
+Statuses: `provisioning`, `running`, `stopping`, `stopped`, `starting`, `restarting`, `updating`, `sleeping`, `waking`, `restoring`, `failed`, `deleting`, `deleted`. Only the lifecycle component moves an instance between them. `create` and `delete` answer at once with `provisioning` and `deleting` and finish in the background; the other actions complete before answering and return the resulting status. Everything in the filesystem outside the mount path is the image and is reset whenever the container is recreated; everything inside survives sleep, stop, restart, resize and template updates and is copied on fork and backup.
 
-The full object is in [API.md](API.md#the-instance-object); lifecycle details in [instances.md](instances.md).
+The full object is in [API.md](API.md); lifecycle details in [instances.md](instances.md).
 
 ## Template
 

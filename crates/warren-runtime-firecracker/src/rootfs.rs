@@ -2,12 +2,20 @@
 //! `mkfs.ext4 -d` packs an exported directory, `debugfs` reads and writes files
 //! inside an image, `e2fsck` + `resize2fs` grow it, and sparse-aware copies and
 //! tar.gz archives move home directories around.
+//!
+//! The exported directory is the filesystem of an arbitrary image, written by
+//! a daemon that runs as root, so nothing here touches a guest path through
+//! plain `std::fs` calls: every path is first resolved by [`resolve_in_root`],
+//! which follows symlinks the way the guest's kernel would (an absolute target
+//! starts over at the export root, `..` never climbs above it), so an image
+//! shipping `etc -> /etc` edits its own `etc`, not the host's.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
+    ffi::OsString,
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use warren_core::{Error, Result};
@@ -44,9 +52,141 @@ pub fn parse_env(text: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Map an absolute guest path to its location under an exported root directory.
-pub fn guest_to_host(rootfs_dir: &Path, guest_path: &str) -> PathBuf {
-    rootfs_dir.join(guest_path.trim_start_matches('/'))
+/// Symlink hops [`resolve_in_root`] follows before it reports a loop; the
+/// kernel's own limit for one path lookup.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// The components of a path for the resolver: names and `..`, with `.` and
+/// empty components dropped. True when the path is absolute.
+fn path_parts(path: &Path) -> (bool, Vec<OsString>) {
+    let mut absolute = false;
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => absolute = true,
+            Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => parts.push(OsString::from("..")),
+            Component::Normal(name) => parts.push(name.to_os_string()),
+        }
+    }
+    (absolute, parts)
+}
+
+/// Where `guest_path` lands under an exported root directory, resolved the
+/// way a kernel with `root` as its `/` would resolve it, so the result is
+/// always inside `root`: `.` and empty components are skipped, `..` goes up
+/// one directory but never above `root`, and a symlink met on the way is
+/// read and followed with its target's components taking the place of the
+/// link (an absolute target starts over at `root`), at most
+/// [`MAX_SYMLINK_HOPS`] times. Once a component does not exist the rest of
+/// the path is appended as written (nothing is there to follow; `..` in it
+/// is refused), so the caller can create it. A component that exists but is
+/// not a directory with more path to go is an error, as `ENOTDIR` would be.
+pub(crate) fn resolve_in_root(root: &Path, guest_path: &str) -> Result<PathBuf> {
+    let (_, parts) = path_parts(Path::new(guest_path));
+    resolve_parts(root, parts, guest_path)
+}
+
+/// [`resolve_in_root`] for the directory part of `guest_path`, returned with
+/// the final component unresolved, so the caller can treat the leaf with
+/// lstat semantics (replace a link there instead of following it).
+pub(crate) fn resolve_parent_in_root(root: &Path, guest_path: &str) -> Result<(PathBuf, OsString)> {
+    let (_, mut parts) = path_parts(Path::new(guest_path));
+    let leaf = match parts.pop() {
+        Some(name) if name != ".." => name,
+        _ => {
+            return Err(Error::invalid(format!(
+                "guest path {guest_path:?} must name a file or directory below /"
+            )));
+        }
+    };
+    let parent = resolve_parts(root, parts, guest_path)?;
+    Ok((parent, leaf))
+}
+
+/// The walk behind [`resolve_in_root`]; `display` is the guest path as given,
+/// for error messages.
+fn resolve_parts(root: &Path, parts: Vec<OsString>, display: &str) -> Result<PathBuf> {
+    let mut queue: VecDeque<OsString> = parts.into();
+    let mut resolved = root.to_path_buf();
+    // Components of `resolved` below `root`; `..` pops only while positive.
+    let mut depth = 0usize;
+    let mut hops = 0usize;
+    while let Some(part) = queue.pop_front() {
+        if part == ".." {
+            if depth > 0 {
+                resolved.pop();
+                depth -= 1;
+            }
+            continue;
+        }
+        let candidate = resolved.join(&part);
+        let meta = match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Nothing from here on exists, so nothing can be followed;
+                // the rest is literal and must not try to climb.
+                if queue.iter().any(|rest| rest == "..") {
+                    return Err(Error::invalid(format!(
+                        "guest path {display:?} has `..` after a component that does not exist"
+                    )));
+                }
+                resolved = candidate;
+                resolved.extend(queue);
+                return Ok(resolved);
+            }
+            Err(e) => {
+                return Err(Error::internal(format!(
+                    "stat {}: {e}",
+                    candidate.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(Error::internal(format!(
+                    "too many levels of symbolic links in {display}"
+                )));
+            }
+            let target = std::fs::read_link(&candidate)
+                .map_err(|e| Error::internal(format!("readlink {}: {e}", candidate.display())))?;
+            let (absolute, target_parts) = path_parts(&target);
+            if absolute {
+                resolved = root.to_path_buf();
+                depth = 0;
+            }
+            for part in target_parts.into_iter().rev() {
+                queue.push_front(part);
+            }
+            continue;
+        }
+        if !meta.is_dir() && !queue.is_empty() {
+            return Err(Error::internal(format!(
+                "{} in {display} is not a directory",
+                candidate.display()
+            )));
+        }
+        resolved = candidate;
+        depth += 1;
+    }
+    Ok(resolved)
+}
+
+/// Remove whatever is at `path` without following a symlink there: the link
+/// itself, a file, or a whole directory tree. A missing path is fine.
+pub(crate) fn remove_leaf(path: &Path) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::internal(format!("stat {}: {e}", path.display()))),
+    };
+    let removed = if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    removed.map_err(|e| Error::internal(format!("remove {}: {e}", path.display())))
 }
 
 /// The last component of a guest path, as `debugfs rdump` names its output.
@@ -65,28 +205,31 @@ pub fn guest_basename(guest_path: &str) -> Result<String> {
     Ok(name)
 }
 
-/// Write a file with `mode` into an exported tree, creating its parents.
-pub(crate) fn write_file(path: &Path, contents: &str, mode: u32) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| Error::internal(format!("mkdir {}: {e}", parent.display())))?;
-    }
+/// Write the guest file `guest_path` with `mode` into the exported tree at
+/// `root`, creating its parents. The directory part is resolved with
+/// [`resolve_parent_in_root`] (so `create_dir_all` only ever extends a path
+/// whose existing ancestors were all checked); a symlink or anything but a
+/// regular file at the leaf is replaced, never written through.
+pub(crate) fn write_file(root: &Path, guest_path: &str, contents: &str, mode: u32) -> Result<()> {
+    let (parent, leaf) = resolve_parent_in_root(root, guest_path)?;
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| Error::internal(format!("mkdir {}: {e}", parent.display())))?;
+    let path = parent.join(leaf);
     // Images ship resolv.conf and friends as symlinks into systemd; replace them.
-    if let Ok(meta) = std::fs::symlink_metadata(path)
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
         && (meta.file_type().is_symlink() || !meta.is_file())
     {
-        std::fs::remove_file(path)
-            .map_err(|e| Error::internal(format!("remove {}: {e}", path.display())))?;
+        remove_leaf(&path)?;
     }
-    std::fs::write(path, contents)
+    std::fs::write(&path, contents)
         .map_err(|e| Error::internal(format!("write {}: {e}", path.display())))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
         .map_err(|e| Error::internal(format!("chmod {}: {e}", path.display())))
 }
 
 /// Write `/etc/warren.env` (mode 0600) into an exported root directory.
 pub fn write_env_file(rootfs_dir: &Path, env: &BTreeMap<String, String>) -> Result<()> {
-    write_file(&rootfs_dir.join(ENV_FILE), &render_env(env), 0o600)
+    write_file(rootfs_dir, ENV_FILE, &render_env(env), 0o600)
 }
 
 /// `/etc/hostname` for an instance.
@@ -108,16 +251,13 @@ pub fn render_resolv() -> String {
 }
 
 /// Hostname, hosts and resolvers for the guest, and the mount path directory
-/// in case the image lacks it.
+/// in case the image lacks it. Every path is resolved inside `rootfs_dir`
+/// ([`resolve_in_root`]), whatever symlinks the image put in the way.
 pub fn write_identity_files(rootfs_dir: &Path, id: &str, mount_path: &str) -> Result<()> {
-    write_file(
-        &rootfs_dir.join("etc/hostname"),
-        &render_hostname(id),
-        0o644,
-    )?;
-    write_file(&rootfs_dir.join("etc/hosts"), &render_hosts(id), 0o644)?;
-    write_file(&rootfs_dir.join("etc/resolv.conf"), &render_resolv(), 0o644)?;
-    let home = guest_to_host(rootfs_dir, mount_path);
+    write_file(rootfs_dir, "etc/hostname", &render_hostname(id), 0o644)?;
+    write_file(rootfs_dir, "etc/hosts", &render_hosts(id), 0o644)?;
+    write_file(rootfs_dir, "etc/resolv.conf", &render_resolv(), 0o644)?;
+    let home = resolve_in_root(rootfs_dir, mount_path)?;
     std::fs::create_dir_all(&home)
         .map_err(|e| Error::internal(format!("mkdir {}: {e}", home.display())))?;
     Ok(())
@@ -621,13 +761,169 @@ mod tests {
 
     #[test]
     fn guest_paths() {
-        assert_eq!(
-            guest_to_host(Path::new("/r"), "/home/agent"),
-            PathBuf::from("/r/home/agent")
-        );
         assert_eq!(guest_basename("/home/agent/").unwrap(), "agent");
         assert!(guest_basename("/").is_err());
         assert!(guest_basename("").is_err());
+    }
+
+    /// The cause of an internal error, for assertions on its text.
+    fn cause(err: &Error) -> String {
+        err.cause().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn resolver_walks_paths_as_the_guest_would() {
+        let tmp = TempDir::new("fc-resolve");
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(root.join("opt/data")).unwrap();
+        std::fs::write(root.join("etc/hostname"), "x\n").unwrap();
+        // Plain paths, with and without a leading slash, `.`, `//` and `..`.
+        assert_eq!(
+            resolve_in_root(&root, "/etc/hostname").unwrap(),
+            root.join("etc/hostname")
+        );
+        assert_eq!(
+            resolve_in_root(&root, "etc//./hostname").unwrap(),
+            root.join("etc/hostname")
+        );
+        assert_eq!(
+            resolve_in_root(&root, "/etc/../opt/data").unwrap(),
+            root.join("opt/data")
+        );
+        // `..` never climbs above the root.
+        assert_eq!(
+            resolve_in_root(&root, "/../../../etc").unwrap(),
+            root.join("etc")
+        );
+        assert_eq!(resolve_in_root(&root, "/").unwrap(), root);
+        // Paths that do not exist yet are appended as written, for mkdir.
+        assert_eq!(
+            resolve_in_root(&root, "/home/agent/work").unwrap(),
+            root.join("home/agent/work")
+        );
+        let err = resolve_in_root(&root, "/home/../etc").unwrap_err();
+        assert!(err.message.contains("`..` after"), "{}", err.message);
+        // A file where a directory is needed.
+        let err = resolve_in_root(&root, "/etc/hostname/x").unwrap_err();
+        assert!(
+            cause(&err).contains("is not a directory"),
+            "{}",
+            cause(&err)
+        );
+        // Relative links are followed relative to their own directory.
+        std::os::unix::fs::symlink("../opt/data", root.join("etc/link")).unwrap();
+        assert_eq!(
+            resolve_in_root(&root, "/etc/link/file").unwrap(),
+            root.join("opt/data/file")
+        );
+        // The parent form keeps the leaf unresolved.
+        std::os::unix::fs::symlink("/opt/data", root.join("etc/abs")).unwrap();
+        let (parent, leaf) = resolve_parent_in_root(&root, "/etc/abs").unwrap();
+        assert_eq!(parent, root.join("etc"));
+        assert_eq!(leaf, "abs");
+        let (parent, leaf) = resolve_parent_in_root(&root, "/etc/abs/f").unwrap();
+        assert_eq!(parent, root.join("opt/data"));
+        assert_eq!(leaf, "f");
+        assert!(resolve_parent_in_root(&root, "/").is_err());
+        assert!(resolve_parent_in_root(&root, "/etc/..").is_err());
+    }
+
+    #[test]
+    fn identity_files_stay_inside_a_root_whose_etc_points_outside() {
+        let tmp = TempDir::new("fc-escape-abs");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("etc")).unwrap();
+        write_identity_files(&root, "ab12cd34ef", "/home/agent").unwrap();
+        write_env_file(&root, &BTreeMap::new()).unwrap();
+        // The absolute target is taken relative to the root, as the guest
+        // kernel would, and the real outside directory is untouched.
+        let mapped = root.join(outside.strip_prefix("/").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(mapped.join("hostname")).unwrap(),
+            "ab12cd34ef\n"
+        );
+        assert!(mapped.join("hosts").is_file());
+        assert!(mapped.join("resolv.conf").is_file());
+        assert!(mapped.join("warren.env").is_file());
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            0,
+            "nothing was written outside the root"
+        );
+        assert!(root.join("home/agent").is_dir());
+    }
+
+    #[test]
+    fn identity_files_stay_inside_a_root_whose_etc_climbs_out() {
+        let tmp = TempDir::new("fc-escape-rel");
+        let root = tmp.path().join("deep/er/root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink("../../..", root.join("etc")).unwrap();
+        // The mount path goes through a link that climbs out as well.
+        std::os::unix::fs::symlink("../../../../..", root.join("home")).unwrap();
+        write_identity_files(&root, "ab12cd34ef", "/home/agent").unwrap();
+        // `..` stops at the root: the files land in the root itself.
+        assert_eq!(
+            std::fs::read_to_string(root.join("hostname")).unwrap(),
+            "ab12cd34ef\n"
+        );
+        assert!(root.join("agent").is_dir());
+        for dir in [
+            tmp.path(),
+            &tmp.path().join("deep"),
+            &tmp.path().join("deep/er"),
+        ] {
+            assert!(!dir.join("hostname").exists(), "{} escaped", dir.display());
+            assert!(!dir.join("hosts").exists());
+            assert!(!dir.join("resolv.conf").exists());
+            assert!(!dir.join("agent").exists());
+        }
+    }
+
+    #[test]
+    fn resolver_reports_symlink_loops() {
+        let tmp = TempDir::new("fc-loop");
+        let root = tmp.path();
+        std::os::unix::fs::symlink("b", root.join("a")).unwrap();
+        std::os::unix::fs::symlink("a", root.join("b")).unwrap();
+        let err = resolve_in_root(root, "/a/hostname").unwrap_err();
+        assert!(err.is_internal());
+        assert_eq!(
+            cause(&err),
+            "too many levels of symbolic links in /a/hostname"
+        );
+        let err = write_file(root, "/a/hostname", "x", 0o644).unwrap_err();
+        assert!(cause(&err).contains("too many levels of symbolic links"));
+        // A link to itself as the leaf is replaced, not followed.
+        std::os::unix::fs::symlink("self", root.join("self")).unwrap();
+        write_file(root, "/self", "me", 0o644).unwrap();
+        assert!(
+            std::fs::symlink_metadata(root.join("self"))
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(std::fs::read_to_string(root.join("self")).unwrap(), "me");
+    }
+
+    #[test]
+    fn remove_leaf_takes_links_files_and_trees() {
+        let tmp = TempDir::new("fc-leaf");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("keep/sub")).unwrap();
+        std::fs::write(root.join("keep/sub/f"), "k").unwrap();
+        std::os::unix::fs::symlink(root.join("keep"), root.join("link")).unwrap();
+        remove_leaf(&root.join("link")).unwrap();
+        assert!(std::fs::symlink_metadata(root.join("link")).is_err());
+        assert!(root.join("keep/sub/f").is_file(), "the target is untouched");
+        std::fs::write(root.join("file"), "f").unwrap();
+        remove_leaf(&root.join("file")).unwrap();
+        remove_leaf(&root.join("file")).unwrap();
+        remove_leaf(&root.join("keep")).unwrap();
+        assert!(!root.join("keep").exists());
     }
 
     #[test]

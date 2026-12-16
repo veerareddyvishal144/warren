@@ -16,13 +16,17 @@ pub enum InstanceStatus {
     Updating,
     Sleeping,
     Waking,
+    /// The disk is being replaced from a backup; the runtime is down and no
+    /// awake slot is held. A daemon restart in this state leaves the
+    /// instance `Failed` with the reason, because the disk may be half written.
+    Restoring,
     Failed,
     Deleting,
     Deleted,
 }
 
 impl InstanceStatus {
-    pub const ALL: [InstanceStatus; 12] = [
+    pub const ALL: [InstanceStatus; 13] = [
         Self::Provisioning,
         Self::Running,
         Self::Stopping,
@@ -32,6 +36,7 @@ impl InstanceStatus {
         Self::Updating,
         Self::Sleeping,
         Self::Waking,
+        Self::Restoring,
         Self::Failed,
         Self::Deleting,
         Self::Deleted,
@@ -48,6 +53,7 @@ impl InstanceStatus {
             Self::Updating => "updating",
             Self::Sleeping => "sleeping",
             Self::Waking => "waking",
+            Self::Restoring => "restoring",
             Self::Failed => "failed",
             Self::Deleting => "deleting",
             Self::Deleted => "deleted",

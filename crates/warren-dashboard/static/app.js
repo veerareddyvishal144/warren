@@ -25,7 +25,7 @@
   const TERMINAL_PORT = 7681;
   const TABS = ['exec', 'chat', 'sessions', 'files', 'logs', 'metrics', 'backups'];
   const AGENT_TABS = ['chat', 'sessions'];
-  const BUSY = ['provisioning', 'starting', 'restarting', 'updating', 'stopping', 'waking', 'deleting'];
+  const BUSY = ['provisioning', 'starting', 'restarting', 'updating', 'stopping', 'waking', 'restoring', 'deleting'];
 
   const state = {
     key: null,

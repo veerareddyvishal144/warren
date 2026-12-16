@@ -287,7 +287,7 @@ fn protocol_error(e: Error) -> ErrorData {
 #[tool_router]
 impl<B: Backend> WarrenServer<B> {
     #[tool(
-        description = "List every instance in the workspace, newest first, as {\"data\": [instance...]}. Each instance has id, name, template, type, status (provisioning|running|stopping|stopped|starting|restarting|updating|sleeping|waking|failed|deleting|deleted), status_reason, resources {cpu, memory, disk}, url, auto_sleep, idle_timeout_seconds and timestamps.",
+        description = "List every instance in the workspace, newest first, as {\"data\": [instance...]}. Each instance has id, name, template, type, status (provisioning|running|stopping|stopped|starting|restarting|updating|sleeping|waking|restoring|failed|deleting|deleted), status_reason, resources {cpu, memory, disk}, url, auto_sleep, idle_timeout_seconds and timestamps.",
         annotations(
             title = "List instances",
             read_only_hint = true,
@@ -344,7 +344,7 @@ impl<B: Backend> WarrenServer<B> {
     }
 
     #[tool(
-        description = "Permanently delete an instance and its disk. Returns {id, status: \"deleting\"}; the final minutes are settled. This cannot be undone.",
+        description = "Permanently delete an instance, its disk and its backups. Returns {id, status: \"deleting\"} as soon as the delete is recorded; the destroy finishes in the background and get_instance then answers not_found. This cannot be undone.",
         annotations(
             title = "Delete instance",
             read_only_hint = false,
